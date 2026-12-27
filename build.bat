@@ -1,7 +1,7 @@
 @echo off
 title ZeroKeys Build Script
 echo Building ZeroKeys.exe with PyInstaller...
-pyinstaller --onefile --windowed --name ZeroKeys --collect-all faster_whisper --collect-all llama_cpp --collect-all customtkinter main.py
+pyinstaller --onefile --windowed --name ZeroKeys --collect-all faster_whisper --collect-all llama_cpp --collect-all customtkinter --collect-all shruti_onnx --collect-all onnxruntime main.py
 if %errorlevel% neq 0 (
     echo PyInstaller failed.
     pause

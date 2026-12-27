@@ -1,4 +1,5 @@
 faster-whisper
+shruti-onnx
 sounddevice
 pyperclip
 numpy

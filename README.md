@@ -101,7 +101,7 @@ The overlay shows a live waveform while you speak. Audio is captured in a backgr
 
 | Component | Library |
 |---|---|
-| Speech-to-text | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) |
+| Speech-to-text | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) + [Shruti](https://huggingface.co/udgamlabs/Shruti-ONNX) Hindi/Hinglish model (ONNX Runtime) |
 | UI | [customtkinter](https://github.com/TomSchimansky/CustomTkinter) |
 | Audio capture | [sounddevice](https://python-sounddevice.readthedocs.io/) |
 | System tray | [pystray](https://pypi.org/project/pystray/) |

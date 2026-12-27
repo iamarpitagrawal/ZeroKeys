@@ -1,0 +1,1339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ZeroKeys — Settings UI plan</title>
+<style>
+  :root{
+    --bg:#070b10;
+    --window:#0f141a;
+    --ink:#f2f6fa;
+    --text:#dfe7f0;
+    --muted:#8e9aab;
+    --faint:#5f6b7b;
+    --line:rgba(255,255,255,.075);
+    --line-2:rgba(255,255,255,.055);
+    --accent:#3ddc97;
+    --accent-deep:#10b981;
+    --teal:#5eead4;
+    --danger:#ff6b6b;
+    --amber:#ffb454;
+    --font:"Segoe UI Variable Text","Segoe UI Variable","Segoe UI",Inter,system-ui,-apple-system,sans-serif;
+    --mono:"Cascadia Code","Cascadia Mono",Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  html,body{margin:0}
+  body{
+    min-height:100vh; font-family:var(--font); color:var(--ink);
+    background:
+      radial-gradient(900px 540px at 10% -10%, rgba(61,220,151,.14), transparent 60%),
+      radial-gradient(860px 600px at 94% 4%, rgba(99,102,241,.17), transparent 62%),
+      radial-gradient(760px 520px at 60% 110%, rgba(20,184,166,.13), transparent 60%),
+      var(--bg);
+    -webkit-font-smoothing:antialiased;
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    padding:34px 22px 26px;
+  }
+  body::before{
+    content:""; position:fixed; inset:0; pointer-events:none; opacity:.32;
+    background-image:radial-gradient(rgba(255,255,255,.10) 1px, transparent 1px);
+    background-size:28px 28px;
+    mask-image:linear-gradient(180deg,#000 0%, transparent 65%);
+  }
+  button,select,input{font-family:inherit}
+  :focus-visible{outline:2px solid rgba(61,220,151,.65); outline-offset:2px}
+
+  .shell{position:relative; width:100%; max-width:980px; display:flex; flex-direction:column; align-items:center; gap:14px}
+
+  /* ============ window frame ============ */
+  .window{
+    width:100%; height:700px; display:flex; overflow:hidden;
+    border-radius:18px; border:1px solid rgba(255,255,255,.09);
+    background:var(--window);
+    box-shadow:0 45px 90px -38px rgba(0,0,0,.85), 0 0 0 1px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.05);
+  }
+
+  /* ============ sidebar ============ */
+  .sidebar{
+    flex:0 0 228px; display:flex; flex-direction:column; padding:20px 14px 16px;
+    background:linear-gradient(180deg,#0c1116 0%,#0a0e13 100%);
+    border-right:1px solid var(--line-2);
+  }
+  .brand{display:flex; align-items:center; gap:11px; padding:4px 8px 24px}
+  .brand__mark{
+    width:36px; height:36px; flex:none; border-radius:11px; display:grid; place-items:center;
+    background:linear-gradient(145deg,#3ddc97,#0f9f86); color:#04140f;
+    box-shadow:0 10px 24px -8px rgba(61,220,151,.65), inset 0 1px 0 rgba(255,255,255,.4);
+  }
+  .brand__mark svg{width:20px; height:20px}
+  .brand__mark--lg{width:48px; height:48px; border-radius:14px}
+  .brand__mark--lg svg{width:26px; height:26px}
+  .brand__text{display:flex; flex-direction:column; gap:2px; min-width:0}
+  .brand__text strong{font-size:15.5px; font-weight:650; letter-spacing:-.015em; color:#f4f8fb}
+  .brand__text span{font-size:10.5px; color:var(--faint); letter-spacing:.015em; white-space:nowrap}
+
+  .nav{display:flex; flex-direction:column; gap:4px}
+  .nav__item{
+    appearance:none; display:flex; align-items:center; gap:10px; width:100%;
+    padding:10px 12px; border-radius:10px; border:1px solid transparent; background:transparent;
+    color:#9aa7b8; font-size:13.5px; font-weight:500; text-align:left; cursor:pointer;
+    transition:background .16s, color .16s, border-color .16s;
+  }
+  .nav__item svg{width:18px; height:18px; flex:none; opacity:.82; transition:color .16s, opacity .16s}
+  .nav__item:hover{background:rgba(255,255,255,.045); color:#e7eef6}
+  .nav__item.is-active{
+    background:linear-gradient(90deg, rgba(61,220,151,.15), rgba(61,220,151,.035));
+    border-color:rgba(61,220,151,.20); color:#f0fdf7;
+  }
+  .nav__item.is-active svg{color:var(--accent); opacity:1}
+  .nav__badge{
+    margin-left:auto; font-style:normal; font-size:9.5px; font-weight:700; letter-spacing:.09em; text-transform:uppercase;
+    padding:2px 6px; border-radius:999px; background:rgba(61,220,151,.13); color:#8ff3d8;
+  }
+  .sidebar__foot{margin-top:auto}
+  .privacy{
+    display:flex; gap:10px; align-items:flex-start; padding:12px; border-radius:12px;
+    border:1px solid rgba(255,255,255,.07); background:rgba(255,255,255,.028);
+  }
+  .privacy svg{width:17px; height:17px; flex:none; color:var(--accent); margin-top:1px}
+  .privacy strong{display:block; font-size:12px; font-weight:600; color:#e6edf4; margin-bottom:2px}
+  .privacy span{display:block; font-size:11px; line-height:1.45; color:var(--muted)}
+
+  /* ============ main column ============ */
+  .main{flex:1 1 auto; min-width:0; display:flex; flex-direction:column; background:linear-gradient(180deg,#10161d 0%,#0f141a 100%)}
+  .caption{
+    flex:0 0 42px; display:flex; align-items:center; justify-content:space-between;
+    padding-left:28px; border-bottom:1px solid rgba(255,255,255,.045);
+    font-size:11.5px; color:#778394; letter-spacing:.02em;
+  }
+  .caption b{color:#a7b3c2; font-weight:600}
+  .caption__btns{display:flex; height:100%}
+  .cap-btn{width:44px; display:grid; place-items:center; color:#8591a1}
+  .cap-btn svg{width:15px; height:15px}
+  .cap-btn--close:hover{background:#e5484d; color:#fff}
+
+  .scroll{flex:1 1 auto; overflow-y:auto; padding:20px 30px 20px; scrollbar-width:thin; scrollbar-color:rgba(255,255,255,.14) transparent}
+  .scroll::-webkit-scrollbar{width:10px}
+  .scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,.10); border-radius:10px; border:3px solid transparent; background-clip:padding-box}
+  .scroll::-webkit-scrollbar-thumb:hover{background-color:rgba(255,255,255,.18)}
+  .scroll::-webkit-scrollbar-track{background:transparent}
+
+  .footer{
+    flex:0 0 62px; display:flex; align-items:center; gap:10px; padding:0 22px 0 28px;
+    border-top:1px solid rgba(255,255,255,.055); background:rgba(9,13,18,.55);
+  }
+  .footer__note{flex:1 1 auto; font-size:11.5px; color:var(--faint); line-height:1.4; transition:color .2s}
+  .footer__note.is-dirty{color:#ffd9a1}
+
+  /* ============ buttons ============ */
+  .btn{
+    appearance:none; font-size:12.5px; font-weight:600; line-height:1.2; padding:9px 15px;
+    border-radius:10px; border:1px solid transparent; cursor:pointer; white-space:nowrap;
+    transition:background .16s, border-color .16s, color .16s, transform .12s, filter .16s;
+  }
+  .btn:active{transform:translateY(1px)}
+  .btn--primary{
+    background:linear-gradient(180deg,#46e4a3,#1fc488); color:#04231a;
+    box-shadow:0 10px 22px -10px rgba(61,220,151,.6), inset 0 1px 0 rgba(255,255,255,.38);
+  }
+  .btn--primary:hover{filter:brightness(1.06)}
+  .btn--primary.is-saved{background:linear-gradient(180deg,#2fcf95,#18a874)}
+  .btn--ghost{background:rgba(255,255,255,.04); border-color:rgba(255,255,255,.10); color:#dbe4ee}
+  .btn--ghost:hover{background:rgba(255,255,255,.08); border-color:rgba(255,255,255,.16)}
+  .btn--danger{background:rgba(255,92,92,.11); border-color:rgba(255,92,92,.34); color:#ff9a9a}
+  .btn--danger:hover{background:rgba(255,92,92,.19); border-color:rgba(255,92,92,.5); color:#ffc0c0}
+
+  /* ============ panels ============ */
+  .panel{display:none}
+  .panel.is-active{display:block; animation:panel-in .24s ease}
+  @keyframes panel-in{from{transform:translateY(4px)} to{transform:none}}
+  .panel__eyebrow{font-size:10.5px; font-weight:700; letter-spacing:.15em; text-transform:uppercase; color:#7fe9c4}
+  .panel__title{margin:6px 0 6px; font-size:22px; font-weight:650; letter-spacing:-.025em; color:#f5f9fc}
+  .panel__lede{margin:0 0 14px; max-width:580px; font-size:13px; line-height:1.5; color:var(--muted)}
+
+  /* ============ cards & rows ============ */
+  .card{
+    border:1px solid var(--line); border-radius:14px; background:rgba(255,255,255,.024);
+    overflow:hidden; margin-bottom:16px;
+  }
+  .card__head{
+    display:flex; align-items:center; gap:8px; padding:11px 18px;
+    font-size:10.5px; font-weight:700; letter-spacing:.13em; text-transform:uppercase; color:var(--faint);
+    border-bottom:1px solid var(--line-2);
+  }
+  .card__head span{margin-left:auto; font-family:var(--mono); font-size:11px; font-weight:500; letter-spacing:0; text-transform:none; color:#7d8998}
+  .card--danger{border-color:rgba(255,92,92,.24); background:rgba(255,92,92,.035)}
+
+  .row{display:flex; align-items:center; gap:14px; padding:15px 18px}
+  .row + .row{border-top:1px solid var(--line-2)}
+  .row__icon{
+    width:36px; height:36px; flex:none; border-radius:10px; display:grid; place-items:center;
+    background:rgba(255,255,255,.045); border:1px solid rgba(255,255,255,.06); color:#b9c5d4;
+  }
+  .row__icon svg{width:18px; height:18px}
+  .row__icon--danger{background:rgba(255,92,92,.10); border-color:rgba(255,92,92,.22); color:#ff9a9a}
+  .row__text{flex:1 1 auto; min-width:0}
+  .row__title{font-size:13.5px; font-weight:600; color:#eef3f9; display:flex; align-items:center; gap:8px}
+  .row__desc{margin-top:2px; font-size:12px; line-height:1.45; color:var(--muted)}
+  .row__control{flex:none; margin-left:auto; display:flex; align-items:center; gap:10px}
+
+  .field{padding:16px 18px}
+  .field + .field{border-top:1px solid var(--line-2)}
+  .field__label{font-size:13.5px; font-weight:600; color:#eef3f9}
+  .field__desc{margin-top:2px; font-size:12px; line-height:1.45; color:var(--muted)}
+  .field__control{margin-top:11px; display:flex; align-items:center; gap:12px; flex-wrap:wrap}
+
+  /* ============ controls ============ */
+  .toggle{position:relative; display:inline-flex; cursor:pointer; flex:none}
+  .toggle input{position:absolute; inset:0; opacity:0; margin:0; cursor:pointer}
+  .toggle__track{
+    display:block; position:relative; width:40px; height:23px; border-radius:999px;
+    background:rgba(255,255,255,.09); border:1px solid rgba(255,255,255,.11);
+    transition:background .2s, border-color .2s;
+  }
+  .toggle__knob{
+    position:absolute; top:2px; left:2px; width:17px; height:17px; border-radius:50%;
+    background:#d9e1ea; box-shadow:0 1px 3px rgba(0,0,0,.45);
+    transition:transform .2s cubic-bezier(.3,.7,.3,1), background .2s;
+  }
+  .toggle input:checked + .toggle__track{background:linear-gradient(180deg,#3ddc97,#22c58b); border-color:rgba(61,220,151,.62)}
+  .toggle input:checked + .toggle__track .toggle__knob{transform:translateX(17px); background:#052e22}
+  .toggle input:focus-visible + .toggle__track{box-shadow:0 0 0 3px rgba(61,220,151,.35)}
+  .toggle input:disabled + .toggle__track{opacity:.45; cursor:not-allowed}
+
+  .select{position:relative; display:inline-flex; align-items:center; flex:0 1 360px; min-width:220px}
+  .select select{
+    appearance:none; -webkit-appearance:none; width:100%; padding:9px 36px 9px 12px;
+    font-size:13px; font-weight:500; color:#eaf0f6; background:#0b1016;
+    border:1px solid rgba(255,255,255,.10); border-radius:10px; cursor:pointer; outline:none;
+    transition:border-color .16s, box-shadow .16s;
+  }
+  .select select:hover{border-color:rgba(255,255,255,.20)}
+  .select select:focus{border-color:rgba(61,220,151,.55); box-shadow:0 0 0 3px rgba(61,220,151,.16)}
+  .select option, .select optgroup{background:#0e141b; color:#e8eef5}
+  .select svg{position:absolute; right:11px; width:15px; height:15px; color:#8491a2; pointer-events:none}
+
+  .seg{
+    display:inline-flex; gap:2px; padding:3px; border-radius:11px;
+    background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.07);
+  }
+  .seg button{
+    appearance:none; border:1px solid transparent; background:transparent; color:#96a3b4;
+    font-size:12.5px; font-weight:550; padding:6px 14px; border-radius:8px; cursor:pointer;
+    transition:background .16s, color .16s, border-color .16s;
+  }
+  .seg button:hover{color:#e8eff6}
+  .seg button[aria-pressed="true"]{
+    background:rgba(61,220,151,.13); border-color:rgba(61,220,151,.30); color:#c2f8e2;
+  }
+
+  .chip{
+    display:inline-flex; align-items:center; font-size:11px; font-weight:550; padding:3px 8px;
+    border-radius:999px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.07); color:#b8c5d4;
+    white-space:nowrap;
+  }
+  .chip--green{color:#9af5d3; background:rgba(61,220,151,.11); border-color:rgba(61,220,151,.22)}
+  .chip--teal{color:#a5f3ea; background:rgba(94,234,212,.10); border-color:rgba(94,234,212,.22)}
+  .meta{display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin-top:10px}
+  .meta__note{font-size:11px; color:var(--faint); margin-left:2px}
+
+  .callout{
+    display:flex; gap:10px; align-items:flex-start; margin-top:4px; padding:10px 14px;
+    border-radius:12px; border:1px solid rgba(255,255,255,.07); background:rgba(255,255,255,.025);
+    font-size:12px; line-height:1.55; color:#a9b6c6;
+  }
+  .callout svg{width:17px; height:17px; flex:none; margin-top:1px; color:var(--accent)}
+  .callout b{color:#e3ebf3; font-weight:600}
+  .callout--warn{border-color:rgba(255,180,84,.28); background:rgba(255,180,84,.07); color:#e9c99a}
+  .callout--warn svg{color:var(--amber)}
+  .callout--warn b{color:#ffe2b8}
+
+  /* ============ input panel ============ */
+  .keycaps{
+    display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+    padding:13px 18px; border-top:1px solid var(--line-2); background:rgba(0,0,0,.13);
+  }
+  .keycaps__label{font-size:10px; font-weight:700; letter-spacing:.14em; text-transform:uppercase; color:var(--faint)}
+  .keycap-row{display:flex; align-items:center; gap:6px}
+  .keycap{
+    min-width:32px; text-align:center; padding:7px 11px; font-size:12.5px; font-weight:600; color:#e9eff6;
+    border-radius:9px; background:linear-gradient(180deg,#242e3a,#161d26);
+    border:1px solid rgba(255,255,255,.13); border-bottom:3px solid rgba(0,0,0,.5);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.12), 0 4px 10px -2px rgba(0,0,0,.4);
+  }
+  .keycap--plus{
+    min-width:0; padding:0 2px; border:0; background:none; box-shadow:none; color:var(--faint); font-weight:500;
+  }
+  .keycaps__hint{margin-left:auto; font-size:11.5px; color:var(--faint)}
+
+  .level{display:flex; align-items:center; gap:8px; font-size:11px; color:var(--faint)}
+  .meter{display:flex; align-items:center; gap:2.5px; height:20px}
+  .meter i{
+    display:block; width:3px; height:14px; border-radius:2px;
+    background:linear-gradient(180deg,#5eead4,#10b981); opacity:.85;
+    transform-origin:center; animation:meter 0.9s ease-in-out infinite alternate;
+  }
+  @keyframes meter{from{transform:scaleY(.25)} to{transform:scaleY(1)}}
+
+  /* ============ AI polish panel ============ */
+  .polish-body{transition:opacity .2s ease, filter .2s ease}
+  .polish-body.is-off{opacity:.42; filter:saturate(.5); pointer-events:none; user-select:none}
+  .group-label{display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin:12px 2px 7px}
+  .group-label b{font-size:12.5px; font-weight:600; color:#dce5ee}
+  .group-label span{font-size:11.5px; color:var(--faint)}
+
+  .mode-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
+  .mode{
+    appearance:none; font:inherit; text-align:left; color:inherit; cursor:pointer;
+    display:flex; flex-direction:column; gap:5px; padding:11px 12px; border-radius:12px;
+    border:1px solid rgba(255,255,255,.08); background:rgba(255,255,255,.024);
+    transition:border-color .16s, background .16s, box-shadow .16s;
+  }
+  .mode:hover{border-color:rgba(255,255,255,.17); background:rgba(255,255,255,.04)}
+  .mode.is-selected{
+    border-color:rgba(61,220,151,.45);
+    background:linear-gradient(180deg, rgba(61,220,151,.11), rgba(61,220,151,.03));
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+  }
+  .mode__top{display:flex; align-items:center; gap:9px}
+  .mode__ico{
+    width:28px; height:28px; flex:none; border-radius:8px; display:grid; place-items:center;
+    background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.07); color:#c6d2df;
+  }
+  .mode__ico svg{width:15px; height:15px}
+  .mode.is-selected .mode__ico{background:rgba(61,220,151,.16); border-color:rgba(61,220,151,.3); color:var(--accent)}
+  .mode__name{font-size:13px; font-weight:600; color:#eef3f9; display:flex; align-items:center; gap:7px; flex-wrap:wrap}
+  .mode__radio{
+    margin-left:auto; width:16px; height:16px; flex:none; border-radius:50%; display:grid; place-items:center;
+    border:1.5px solid rgba(255,255,255,.22); transition:border-color .16s;
+  }
+  .mode__radio::after{
+    content:""; width:8px; height:8px; border-radius:50%; background:var(--accent);
+    transform:scale(0); transition:transform .18s cubic-bezier(.3,1.4,.5,1);
+  }
+  .mode.is-selected .mode__radio{border-color:var(--accent)}
+  .mode.is-selected .mode__radio::after{transform:scale(1)}
+  .mode__desc{font-size:11.5px; line-height:1.45; color:var(--muted)}
+  .mini-tag{
+    font-size:9px; font-weight:700; letter-spacing:.08em; text-transform:uppercase;
+    padding:2px 6px; border-radius:999px; background:rgba(61,220,151,.14); color:#8ff3d8;
+  }
+
+  .model-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; transition:opacity .2s}
+  .model-grid.is-off{opacity:.45}
+  .choice{
+    appearance:none; font:inherit; text-align:left; color:inherit; cursor:pointer;
+    display:flex; align-items:center; gap:10px; padding:8px 11px; border-radius:11px;
+    border:1px solid rgba(255,255,255,.08); background:rgba(255,255,255,.024);
+    transition:border-color .16s, background .16s;
+  }
+  .choice:hover{border-color:rgba(255,255,255,.17); background:rgba(255,255,255,.04)}
+  .choice.is-selected{border-color:rgba(61,220,151,.45); background:rgba(61,220,151,.075)}
+  .choice:disabled{opacity:.36; cursor:not-allowed}
+  .choice:disabled:hover{border-color:rgba(255,255,255,.08); background:rgba(255,255,255,.024)}
+  .choice__dot{
+    width:15px; height:15px; flex:none; border-radius:50%; display:grid; place-items:center;
+    border:1.5px solid rgba(255,255,255,.22); transition:border-color .16s;
+  }
+  .choice__dot::after{
+    content:""; width:7px; height:7px; border-radius:50%; background:var(--accent);
+    transform:scale(0); transition:transform .16s cubic-bezier(.3,1.4,.5,1);
+  }
+  .choice.is-selected .choice__dot{border-color:var(--accent)}
+  .choice.is-selected .choice__dot::after{transform:scale(1)}
+  .choice__txt{display:flex; flex-direction:column; gap:1px; min-width:0; flex:1 1 auto}
+  .choice__name{font-size:12.5px; font-weight:600; color:#eef3f9; white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .choice__sub{font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis}
+  .choice__tag{
+    flex:none; font-size:9px; font-weight:700; letter-spacing:.06em; text-transform:uppercase;
+    padding:2px 6px; border-radius:6px; color:#9fb0c2; background:rgba(255,255,255,.05);
+    border:1px solid rgba(255,255,255,.07);
+  }
+  .choice.is-selected .choice__tag{color:#8ff3d8; background:rgba(61,220,151,.12); border-color:rgba(61,220,151,.22)}
+  .polish-note{margin:8px 2px 0; font-size:11.5px; line-height:1.5; color:var(--faint)}
+
+  /* ============ about panel ============ */
+  .hero-card{
+    display:flex; align-items:center; gap:14px; flex-wrap:wrap; padding:18px;
+    border:1px solid var(--line); border-radius:16px; margin-bottom:16px;
+    background:
+      radial-gradient(360px 150px at 8% 0%, rgba(61,220,151,.16), transparent 70%),
+      linear-gradient(140deg, rgba(255,255,255,.045), rgba(255,255,255,.015));
+  }
+  .hero-card__txt{flex:1 1 240px; min-width:0}
+  .hero-card__name{display:flex; align-items:center; gap:9px; font-size:19px; font-weight:650; letter-spacing:-.02em; color:#f5f9fc}
+  .hero-card__txt p{margin:4px 0 0; font-size:12.5px; line-height:1.5; color:var(--muted)}
+  .hero-card__links{display:flex; gap:8px; flex-wrap:wrap}
+  .btn--sm{padding:7px 11px; font-size:12px; border-radius:9px}
+
+  .file-row{
+    display:grid; grid-template-columns:108px 92px 1fr; gap:10px; align-items:baseline;
+    padding:12px 18px; font-size:12.5px;
+  }
+  .file-row + .file-row{border-top:1px solid var(--line-2)}
+  .file-row__name{font-weight:550; color:#dfe7f0}
+  .file-row code{font-family:var(--mono); font-size:11.5px; color:#8ff3d8}
+  .file-row__desc{color:var(--muted); line-height:1.45}
+
+  /* ============ footer caption + toast ============ */
+  .under{margin:0; font-size:11.5px; color:var(--faint); text-align:center; line-height:1.6}
+  .under code{font-family:var(--mono); color:#8794a5}
+
+  .toast{
+    position:fixed; top:20px; left:50%; z-index:20; display:flex; align-items:center; gap:8px;
+    max-width:calc(100vw - 32px); padding:10px 16px; border-radius:999px;
+    background:rgba(13,19,25,.95); border:1px solid rgba(61,220,151,.38); color:#e9f9f2;
+    font-size:12.5px; font-weight:550; box-shadow:0 18px 40px -12px rgba(0,0,0,.7);
+    -webkit-backdrop-filter:blur(12px); backdrop-filter:blur(12px);
+    opacity:0; pointer-events:none; transform:translate(-50%,-14px);
+    transition:opacity .22s ease, transform .22s ease;
+  }
+  .toast svg{width:15px; height:15px; flex:none; color:var(--accent)}
+  .toast.show{opacity:1; transform:translate(-50%,0)}
+  .toast--warn{border-color:rgba(255,180,84,.42); color:#ffe9cc}
+  .toast--warn svg{color:var(--amber)}
+
+  /* ============ responsive ============ */
+  @media (max-height:780px){
+    .window{height:calc(100vh - 84px); min-height:540px}
+  }
+  @media (max-width:860px){
+    body{padding:16px 12px}
+    .window{flex-direction:column; height:auto; max-height:none}
+    .sidebar{flex:0 0 auto; width:100%; flex-direction:row; align-items:center; gap:10px; padding:10px 12px; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line-2)}
+    .brand{padding:0 6px 0 2px}
+    .brand__text span{display:none}
+    .nav{flex-direction:row; gap:4px}
+    .nav__item{width:auto; white-space:nowrap; padding:8px 10px}
+    .sidebar__foot,.nav__badge{display:none}
+    .scroll{padding:20px 18px; overflow:visible}
+    .footer{flex-wrap:wrap; padding:12px 18px; flex-basis:auto; gap:10px}
+    .footer__note{flex-basis:100%}
+    .mode-grid,.model-grid{grid-template-columns:1fr}
+    .file-row{grid-template-columns:1fr; gap:3px}
+  }
+  @media (max-width:420px){
+    .row{flex-wrap:wrap}
+    .select{min-width:0; flex-basis:100%}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:.001ms !important; animation-iteration-count:1 !important; transition-duration:.001ms !important}
+  }
+</style>
+<style>
+  /* ============ THEME TOGGLE (always on) ============ */
+  html{color-scheme:dark}
+  .caption__right{display:flex; align-items:center; gap:8px; height:100%}
+  .theme-toggle{
+    position:relative; display:inline-flex; align-items:center; width:64px; height:30px; padding:3px;
+    border-radius:999px; border:1px solid rgba(255,255,255,.12); background:rgba(255,255,255,.06);
+    cursor:pointer; flex:none; transition:background .2s, border-color .2s, box-shadow .2s, transform .12s;
+  }
+  .theme-toggle:active{transform:scale(.96)}
+  .theme-toggle__thumb{
+    position:absolute; top:2px; left:2px; width:24px; height:24px; border-radius:50%;
+    background:linear-gradient(180deg,#fff,#e3ebf3); box-shadow:0 2px 6px rgba(0,0,0,.4);
+    transition:transform .26s cubic-bezier(.3,.7,.3,1);
+  }
+  html[data-theme="dark"] .theme-toggle__thumb{transform:translateX(32px)}
+  .theme-toggle__ico{
+    position:relative; z-index:1; width:28px; height:24px; display:grid; place-items:center;
+    color:rgba(148,163,184,.8); transition:color .2s;
+  }
+  .theme-toggle__ico svg{width:15px; height:15px}
+  html[data-theme="dark"] .theme-toggle__ico--moon{color:#0F172A}
+</style>
+<style id="theme-light">
+  /* ============ LIGHT & BRIGHT THEME ============ */
+  html{color-scheme:light}
+  :root{
+    --bg:#F4F8FC;
+    --window:#FFFFFF;
+    --ink:#0F172A;
+    --text:#334155;
+    --muted:#64748B;
+    --faint:#7B8A9E;
+    --line:rgba(15,23,42,.08);
+    --line-2:rgba(15,23,42,.06);
+    --accent:#10B981;
+    --accent-deep:#059669;
+    --teal:#0EA5E9;
+    --danger:#FF5C6C;
+    --amber:#F59E0B;
+  }
+  body{
+    color:var(--ink);
+    background:
+      radial-gradient(900px 540px at 8% -8%, rgba(167,243,208,.85), transparent 60%),
+      radial-gradient(860px 600px at 94% 2%, rgba(191,219,254,.85), transparent 62%),
+      radial-gradient(760px 560px at 68% 106%, rgba(221,214,254,.65), transparent 60%),
+      radial-gradient(620px 420px at 26% 92%, rgba(254,215,170,.42), transparent 60%),
+      var(--bg);
+  }
+  body::before{opacity:.45; background-image:radial-gradient(rgba(15,23,42,.10) 1px, transparent 1px)}
+  :focus-visible{outline-color:rgba(16,185,129,.55)}
+
+  /* ----- frame + sidebar ----- */
+  .window{
+    border-color:rgba(255,255,255,.9);
+    background:linear-gradient(180deg,#FFFFFF 0%,#F8FBFE 100%);
+    box-shadow:0 0 0 1px rgba(15,23,42,.06), 0 40px 90px -32px rgba(30,64,175,.38), 0 16px 36px -24px rgba(15,23,42,.18), inset 0 1px 0 #fff;
+  }
+  .sidebar{background:linear-gradient(180deg,#F8FBFE 0%,#F0F7FB 100%); border-right-color:var(--line-2)}
+  .brand__mark{
+    background:linear-gradient(145deg,#14D49A,#0EA5E9); color:#fff;
+    box-shadow:0 10px 24px -8px rgba(16,185,129,.55), inset 0 1px 0 rgba(255,255,255,.5);
+  }
+  .brand__text strong{color:#0F172A}
+  .brand__text span{color:#7B8A9E}
+  .nav__item{color:#475569}
+  .nav__item svg{opacity:.72}
+  .nav__item:hover{background:rgba(15,23,42,.045); color:#0F172A}
+  .nav__item.is-active{background:linear-gradient(90deg, rgba(16,185,129,.15), rgba(14,165,233,.06)); border-color:rgba(16,185,129,.26); color:#065F46}
+  .nav__item.is-active svg{color:#059669; opacity:1}
+  .nav__badge{background:rgba(16,185,129,.13); color:#047857}
+  .privacy{
+    border-color:rgba(15,23,42,.07); background:rgba(255,255,255,.78);
+    box-shadow:inset 0 1px 0 #fff, 0 10px 22px -20px rgba(15,23,42,.28);
+  }
+  .privacy svg{color:#059669}
+  .privacy strong{color:#0F172A}
+  .privacy span{color:#64748B}
+
+  /* ----- main column ----- */
+  .main{background:linear-gradient(180deg,#FFFFFF 0%,#F8FBFE 100%)}
+  .caption{border-bottom-color:rgba(15,23,42,.06); color:#64748B}
+  .caption b{color:#334155}
+  .cap-btn{color:#64748B}
+  .cap-btn--close:hover{background:#FF5C6C; color:#fff}
+  .scroll{scrollbar-color:rgba(15,23,42,.20) transparent}
+  .scroll::-webkit-scrollbar-thumb{background:rgba(15,23,42,.14)}
+  .scroll::-webkit-scrollbar-thumb:hover{background-color:rgba(15,23,42,.24)}
+  .footer{border-top-color:rgba(15,23,42,.06); background:rgba(246,250,253,.88)}
+  .footer__note{color:#7B8A9E}
+  .footer__note.is-dirty{color:#B45309}
+
+  /* ----- theme toggle (light look) ----- */
+  .theme-toggle{
+    border-color:rgba(15,23,42,.08); background:rgba(255,255,255,.80);
+    box-shadow:inset 0 1px 0 #fff, 0 8px 18px -10px rgba(30,64,175,.28);
+  }
+  .theme-toggle__thumb{background:linear-gradient(145deg,#14D49A,#0EA5E9); box-shadow:0 3px 8px -2px rgba(16,185,129,.55)}
+  .theme-toggle__ico--sun{color:#fff}
+  .theme-toggle__ico--moon{color:#64748B}
+
+  /* ----- buttons ----- */
+  .btn--primary{
+    background:linear-gradient(180deg,#2FD8A2,#10B981); color:#fff;
+    box-shadow:0 10px 22px -10px rgba(16,185,129,.6), inset 0 1px 0 rgba(255,255,255,.35);
+  }
+  .btn--primary.is-saved{background:linear-gradient(180deg,#22C58B,#059669)}
+  .btn--ghost{background:#FFFFFF; border-color:rgba(15,23,42,.10); color:#334155; box-shadow:0 1px 2px rgba(15,23,42,.04)}
+  .btn--ghost:hover{background:#F8FAFC; border-color:rgba(15,23,42,.20)}
+  .btn--danger{background:rgba(255,92,108,.08); border-color:rgba(255,92,108,.30); color:#DC2626}
+  .btn--danger:hover{background:rgba(255,92,108,.14); border-color:rgba(255,92,108,.45); color:#B91C1C}
+
+  /* ----- panels ----- */
+  .panel__eyebrow{color:#059669}
+  .panel__title{color:#0F172A}
+  .panel__lede{color:#64748B}
+
+  /* ----- cards & rows ----- */
+  .card{
+    border-color:var(--line); background:rgba(255,255,255,.84);
+    box-shadow:0 1px 2px rgba(15,23,42,.03), 0 14px 30px -26px rgba(15,23,42,.22);
+  }
+  .card__head{color:#7B8A9E}
+  .card__head span{color:#0E7490}
+  .card--danger{border-color:rgba(255,92,108,.26); background:rgba(255,92,108,.04)}
+  .row__icon{background:linear-gradient(145deg,#F1F5F9,#E9F6F2); border-color:rgba(15,23,42,.06); color:#0E7490}
+  .row__icon--danger{background:rgba(255,92,108,.10); border-color:rgba(255,92,108,.22); color:#E11D48}
+  .row__title{color:#0F172A}
+  .row__desc{color:#64748B}
+  .field__label{color:#0F172A}
+  .field__desc{color:#64748B}
+
+  /* ----- controls ----- */
+  .toggle__track{background:#E2E8F0; border-color:rgba(15,23,42,.08)}
+  .toggle__knob{background:#fff; box-shadow:0 1px 3px rgba(15,23,42,.30)}
+  .toggle input:checked + .toggle__track{background:linear-gradient(180deg,#2FD8A2,#10B981); border-color:rgba(16,185,129,.55)}
+  .toggle input:checked + .toggle__track .toggle__knob{background:#fff}
+  .toggle input:focus-visible + .toggle__track{box-shadow:0 0 0 3px rgba(16,185,129,.28)}
+
+  .select select{
+    color:#0F172A; background:#FFFFFF; border-color:rgba(15,23,42,.12);
+    box-shadow:0 1px 2px rgba(15,23,42,.04);
+  }
+  .select select:hover{border-color:rgba(15,23,42,.24)}
+  .select select:focus{border-color:rgba(16,185,129,.55); box-shadow:0 0 0 3px rgba(16,185,129,.16)}
+  .select option, .select optgroup{background:#FFFFFF; color:#0F172A}
+  .select svg{color:#64748B}
+
+  .seg{background:rgba(15,23,42,.04); border-color:rgba(15,23,42,.06)}
+  .seg button{color:#64748B}
+  .seg button:hover{color:#0F172A}
+  .seg button[aria-pressed="true"]{background:#D1FAE5; border-color:#6EE7B7; color:#047857}
+
+  .chip{background:#F1F5F9; border-color:rgba(15,23,42,.07); color:#475569}
+  .chip--green{color:#047857; background:#D1FAE5; border-color:rgba(16,185,129,.28)}
+  .chip--teal{color:#0369A1; background:#E0F2FE; border-color:rgba(14,165,233,.28)}
+  .meta__note{color:#7B8A9E}
+
+  .callout{border-color:rgba(15,23,42,.07); background:rgba(255,255,255,.80); color:#475569}
+  .callout svg{color:#059669}
+  .callout b{color:#0F172A}
+  .callout--warn{border-color:rgba(245,158,11,.32); background:rgba(254,243,199,.70); color:#92400E}
+  .callout--warn svg{color:#D97706}
+  .callout--warn b{color:#78350F}
+
+  /* ----- input panel ----- */
+  .keycaps{border-top-color:var(--line-2); background:rgba(241,247,251,.78)}
+  .keycaps__label{color:#7B8A9E}
+  .keycap{
+    color:#0F172A; background:linear-gradient(180deg,#FFFFFF,#F1F5F9);
+    border-color:rgba(15,23,42,.12); border-bottom-color:#CBD5E1;
+    box-shadow:inset 0 1px 0 #fff, 0 4px 10px -3px rgba(15,23,42,.18);
+  }
+  .keycap--plus{color:#94A3B8}
+  .keycaps__hint{color:#7B8A9E}
+  .level{color:#7B8A9E}
+  .meter i{background:linear-gradient(180deg,#34D399,#0EA5E9); opacity:.9}
+
+  /* ----- AI polish panel ----- */
+  .group-label b{color:#334155}
+  .group-label span{color:#7B8A9E}
+  .mode{border-color:rgba(15,23,42,.08); background:rgba(255,255,255,.84)}
+  .mode:hover{border-color:rgba(15,23,42,.18); background:#FFFFFF}
+  .mode.is-selected{
+    border-color:rgba(16,185,129,.48);
+    background:linear-gradient(180deg, rgba(209,250,229,.62), rgba(255,255,255,.94));
+    box-shadow:inset 0 1px 0 #fff, 0 10px 22px -18px rgba(16,185,129,.55);
+  }
+  .mode__ico{background:#F1F5F9; border-color:rgba(15,23,42,.06); color:#64748B}
+  .mode.is-selected .mode__ico{background:rgba(16,185,129,.15); border-color:rgba(16,185,129,.32); color:#059669}
+  .mode__name{color:#0F172A}
+  .mode__radio{border-color:rgba(15,23,42,.22)}
+  .mode__desc{color:#64748B}
+  .mini-tag{background:#D1FAE5; color:#047857}
+
+  .choice{border-color:rgba(15,23,42,.08); background:rgba(255,255,255,.84)}
+  .choice:hover{border-color:rgba(15,23,42,.18); background:#FFFFFF}
+  .choice.is-selected{border-color:rgba(16,185,129,.48); background:rgba(209,250,229,.58)}
+  .choice:disabled:hover{border-color:rgba(15,23,42,.08); background:rgba(255,255,255,.84)}
+  .choice__dot{border-color:rgba(15,23,42,.22)}
+  .choice__name{color:#0F172A}
+  .choice__sub{color:#64748B}
+  .choice__tag{color:#64748B; background:#F1F5F9; border-color:rgba(15,23,42,.06)}
+  .choice.is-selected .choice__tag{color:#047857; background:rgba(16,185,129,.13); border-color:rgba(16,185,129,.28)}
+  .polish-note{color:#7B8A9E}
+
+  /* ----- about panel ----- */
+  .hero-card{
+    border-color:var(--line);
+    background:
+      radial-gradient(360px 150px at 8% 0%, rgba(167,243,208,.72), transparent 70%),
+      linear-gradient(140deg,#FFFFFF 0%,#F0F9FF 55%,#F7F5FF 100%);
+    box-shadow:0 1px 2px rgba(15,23,42,.03), 0 18px 36px -28px rgba(30,64,175,.30);
+  }
+  .hero-card__name{color:#0F172A}
+  .hero-card__txt p{color:#64748B}
+  .file-row__name{color:#334155}
+  .file-row code{color:#0E7490}
+  .file-row__desc{color:#64748B}
+  .under{color:#64748B}
+  .under code{color:#0E7490}
+
+  /* ----- toast ----- */
+  .toast{
+    background:rgba(255,255,255,.96); border-color:rgba(16,185,129,.42); color:#065F46;
+    box-shadow:0 18px 40px -16px rgba(15,23,42,.28), 0 2px 8px rgba(15,23,42,.06);
+  }
+  .toast svg{color:#059669}
+  .toast--warn{border-color:rgba(245,158,11,.45); color:#92400E}
+  .toast--warn svg{color:#D97706}
+</style>
+<script>
+  (function () {
+    var t = 'light';
+    try { t = localStorage.getItem('zk-theme') || 'light'; } catch (e) {}
+    document.documentElement.dataset.theme = t;
+    if (t === 'dark') document.getElementById('theme-light').disabled = true;
+  })();
+</script>
+</head>
+<body>
+<main class="shell">
+  <div class="window" role="application" aria-label="ZeroKeys settings">
+
+    <!-- ================= SIDEBAR ================= -->
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a4 4 0 0 0 4-4V7a4 4 0 0 0-8 0v4a4 4 0 0 0 4 4Z"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/></svg>
+        </span>
+        <div class="brand__text">
+          <strong>ZeroKeys</strong>
+          <span>Don't Type. Just Speak.</span>
+        </div>
+      </div>
+
+      <nav class="nav" role="tablist" aria-label="Settings sections">
+        <button class="nav__item is-active" type="button" role="tab" aria-selected="true" data-panel="general">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h8M16 7h4M4 17h4M12 17h8"/><circle cx="14" cy="7" r="2.1"/><circle cx="10" cy="17" r="2.1"/></svg>
+          <span>General</span>
+        </button>
+        <button class="nav__item" type="button" role="tab" aria-selected="false" data-panel="transcription">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 10v4"/></svg>
+          <span>Transcription</span>
+        </button>
+        <button class="nav__item" type="button" role="tab" aria-selected="false" data-panel="input">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.8" y="6" width="18.4" height="12" rx="2.6"/><path d="M7 10h.01M11 10h.01M15 10h.01M8.5 14h7"/></svg>
+          <span>Input</span>
+        </button>
+        <button class="nav__item" type="button" role="tab" aria-selected="false" data-panel="polish">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 13.8 9l5.5 1.8-5.5 1.8L12 18l-1.8-5.4L4.7 10.8 10.2 9 12 3.5Z"/><path d="M19 15.5v3M17.5 17h3"/></svg>
+          <span>AI Polish</span>
+          <em class="nav__badge">local</em>
+        </button>
+        <button class="nav__item" type="button" role="tab" aria-selected="false" data-panel="about">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".95" fill="currentColor" stroke="none"/></svg>
+          <span>About</span>
+        </button>
+      </nav>
+
+      <div class="sidebar__foot">
+        <div class="privacy">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 5 6v5.5c0 4.2 2.8 7.4 7 9 4.2-1.6 7-4.8 7-9V6l-7-2.5Z"/><path d="m9.3 12 1.9 1.9 3.6-3.8"/></svg>
+          <div>
+            <strong>100% local</strong>
+            <span>Your voice and text never leave this PC.</span>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================= MAIN ================= -->
+    <section class="main">
+      <div class="caption">
+        <span><b>ZeroKeys</b> &nbsp;—&nbsp; Settings</span>
+        <div class="caption__right">
+          <button class="theme-toggle" id="themeToggle" type="button" aria-label="Switch to dark theme" title="Switch to dark theme" aria-pressed="false">
+            <span class="theme-toggle__thumb" aria-hidden="true"></span>
+            <span class="theme-toggle__ico theme-toggle__ico--sun" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg></span>
+            <span class="theme-toggle__ico theme-toggle__ico--moon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.2 8.2 0 0 1 9.5 4 8.4 8.4 0 1 0 20 14.5Z"/></svg></span>
+          </button>
+          <div class="caption__btns" aria-hidden="true">
+            <span class="cap-btn"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M5 10h10"/></svg></span>
+            <span class="cap-btn"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5" y="5" width="10" height="10" rx="1.4"/></svg></span>
+            <span class="cap-btn cap-btn--close"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="m5.5 5.5 9 9m0-9-9 9"/></svg></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="scroll">
+
+        <!-- ---------- GENERAL ---------- -->
+        <section class="panel is-active" id="panel-general" role="tabpanel">
+          <span class="panel__eyebrow">General</span>
+          <h2 class="panel__title">Behavior</h2>
+          <p class="panel__lede">Small choices that shape how ZeroKeys fits into your day.</p>
+
+          <div class="card">
+            <div class="row">
+              <span class="row__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4.5" width="12" height="16" rx="2.4"/><path d="M9.5 4.5h5v2.6h-5z"/><path d="M9 12h6M9 15.5h4"/></svg>
+              </span>
+              <div class="row__text">
+                <div class="row__title">Auto-paste at cursor</div>
+                <div class="row__desc">Inserts finished text with Ctrl+V into the app you're using. Turn off to copy to the clipboard instead.</div>
+              </div>
+              <div class="row__control">
+                <label class="toggle"><input type="checkbox" id="autoPasteToggle" checked aria-label="Auto-paste at cursor" /><span class="toggle__track"><span class="toggle__knob"></span></span></label>
+              </div>
+            </div>
+
+            <div class="row">
+              <span class="row__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3.5 8.5 4.5L12 12.5 3.5 8 12 3.5Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16 8.5 4.5 8.5-4.5"/></svg>
+              </span>
+              <div class="row__text">
+                <div class="row__title">Keep overlay on top</div>
+                <div class="row__desc">Pins the floating bar above other windows so it's always in reach.</div>
+              </div>
+              <div class="row__control">
+                <label class="toggle"><input type="checkbox" id="ontopToggle" checked aria-label="Keep overlay on top" /><span class="toggle__track"><span class="toggle__knob"></span></span></label>
+              </div>
+            </div>
+
+            <div class="row">
+              <span class="row__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v8"/><path d="M7.2 6.6a7.5 7.5 0 1 0 9.6 0"/></svg>
+              </span>
+              <div class="row__text">
+                <div class="row__title">Launch at Windows startup</div>
+                <div class="row__desc">Starts ZeroKeys quietly when you sign in, ready for your first hotkey.</div>
+              </div>
+              <div class="row__control">
+                <label class="toggle"><input type="checkbox" id="startupToggle" aria-label="Launch at Windows startup" /><span class="toggle__track"><span class="toggle__knob"></span></span></label>
+              </div>
+            </div>
+
+            <div class="row">
+              <span class="row__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 7h14M8 12h8M10 17h4"/></svg>
+              </span>
+              <div class="row__text">
+                <div class="row__title">Aggressive filler removal</div>
+                <div class="row__desc">Tighter rule-based cleanup: “going to” becomes “gonna”, “want to” becomes “wanna”.</div>
+              </div>
+              <div class="row__control">
+                <label class="toggle"><input type="checkbox" id="aggressiveToggle" aria-label="Aggressive filler removal" /><span class="toggle__track"><span class="toggle__knob"></span></span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".95" fill="currentColor" stroke="none"/></svg>
+            <div><b>Heads up.</b> Overlay position is remembered automatically when you drag the bar — no setting needed.</div>
+          </div>
+        </section>
+
+        <!-- ---------- TRANSCRIPTION ---------- -->
+        <section class="panel" id="panel-transcription" role="tabpanel">
+          <span class="panel__eyebrow">Transcription</span>
+          <h2 class="panel__title">Speech to text</h2>
+          <p class="panel__lede">Pick the speech model and the language you speak. Everything runs offline on your CPU.</p>
+
+          <div class="card">
+            <div class="field">
+              <label class="field__label" for="modelSelect">Speech model</label>
+              <div class="field__desc">Bigger models are more accurate but slower. Downloaded once, then fully offline.</div>
+              <div class="field__control">
+                <div class="select">
+                  <select id="modelSelect">
+                    <optgroup label="English only">
+                      <option value="tiny.en">tiny.en</option>
+                      <option value="base.en" selected>base.en</option>
+                      <option value="small.en">small.en</option>
+                      <option value="medium.en">medium.en</option>
+                    </optgroup>
+                    <optgroup label="Multilingual · 99+ languages">
+                      <option value="tiny">tiny</option>
+                      <option value="base">base</option>
+                      <option value="small">small</option>
+                      <option value="medium">medium</option>
+                      <option value="large-v3">large-v3</option>
+                    </optgroup>
+                    <optgroup label="Distil · faster, English only">
+                      <option value="distil-small.en">distil-small.en</option>
+                      <option value="distil-medium.en">distil-medium.en</option>
+                      <option value="distil-large-v3">distil-large-v3</option>
+                    </optgroup>
+                  </select>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"/></svg>
+                </div>
+              </div>
+              <div class="meta" id="modelMeta"></div>
+            </div>
+
+            <div class="field">
+              <div class="field__label">Spoken language</div>
+              <div class="field__desc">Fix the language for speed, or let Whisper detect it automatically.</div>
+              <div class="field__control">
+                <div class="seg" id="langSeg" role="group" aria-label="Spoken language">
+                  <button type="button" data-seg="lang" data-value="en" aria-pressed="true">English</button>
+                  <button type="button" data-seg="lang" data-value="hi" aria-pressed="false">हिन्दी</button>
+                  <button type="button" data-seg="lang" data-value="auto" aria-pressed="false">Auto-detect</button>
+                </div>
+              </div>
+              <div class="callout callout--warn" id="langWarn" hidden style="margin-top:12px">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4.6 3.7 19h16.6L12 4.6Z"/><path d="M12 10v4"/><circle cx="12" cy="16.4" r=".9" fill="currentColor" stroke="none"/></svg>
+                <div><b>This model only speaks English.</b> Switch to a multilingual model — small, medium or large-v3 — to dictate in हिन्दी.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 5 6v5.5c0 4.2 2.8 7.4 7 9 4.2-1.6 7-4.8 7-9V6l-7-2.5Z"/><path d="m9.3 12 1.9 1.9 3.6-3.8"/></svg>
+            <div><b>Private by default.</b> Audio is transcribed on this PC with Whisper — nothing is uploaded. A new speech model takes effect after restarting ZeroKeys.</div>
+          </div>
+        </section>
+
+        <!-- ---------- INPUT ---------- -->
+        <section class="panel" id="panel-input" role="tabpanel">
+          <span class="panel__eyebrow">Input</span>
+          <h2 class="panel__title">Hotkey &amp; microphone</h2>
+          <p class="panel__lede">Choose how you summon ZeroKeys and which microphone listens for your voice.</p>
+
+          <div class="card">
+            <div class="field">
+              <label class="field__label" for="hotkeySelect">Dictation hotkey</label>
+              <div class="field__desc">Press once to start recording, press again to stop and transcribe.</div>
+              <div class="field__control">
+                <div class="select">
+                  <select id="hotkeySelect">
+                    <option value="Alt+X" selected>Alt + X</option>
+                    <option value="Ctrl+Shift+V">Ctrl + Shift + V</option>
+                    <option value="Ctrl+Win+V">Ctrl + Win + V</option>
+                    <option value="Ctrl+Alt+V">Ctrl + Alt + V</option>
+                    <option value="Ctrl+Shift+Space">Ctrl + Shift + Space</option>
+                    <option value="Ctrl+Win+Space">Ctrl + Win + Space</option>
+                    <option value="Win+Shift+V">Win + Shift + V</option>
+                  </select>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"/></svg>
+                </div>
+              </div>
+            </div>
+            <div class="keycaps">
+              <span class="keycaps__label">Preview</span>
+              <div class="keycap-row" id="hotkeyPreview" aria-live="polite"></div>
+              <span class="keycaps__hint">Works system-wide · applies immediately</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="field">
+              <label class="field__label" for="micSelect">Microphone</label>
+              <div class="field__desc">Used for new recordings. Leave on system default unless you use a dedicated mic.</div>
+              <div class="field__control">
+                <div class="select">
+                  <select id="micSelect">
+                    <option value="" selected>System default</option>
+                    <option value="1">Microphone Array (Realtek Audio)</option>
+                    <option value="2">Headset Microphone (Jabra Evolve2 40)</option>
+                    <option value="3">USB Microphone (Blue Yeti)</option>
+                  </select>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9.5 6 6 6-6"/></svg>
+                </div>
+                <span class="level" aria-hidden="true"><span class="meter" id="meter"></span>Input level</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="callout">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".95" fill="currentColor" stroke="none"/></svg>
+            <div><b>Prefer clicking?</b> You can also start and stop dictation from the tray icon menu or by clicking the mic button on the overlay.</div>
+          </div>
+        </section>
+
+        <!-- ---------- AI POLISH ---------- -->
+        <section class="panel" id="panel-polish" role="tabpanel">
+          <span class="panel__eyebrow">AI Polish</span>
+          <h2 class="panel__title">Make it read well</h2>
+          <p class="panel__lede">A local LLM removes filler words, fixes punctuation and smooths sentences before text reaches your cursor.</p>
+
+          <div class="card">
+            <div class="row">
+              <span class="row__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 13.8 9l5.5 1.8-5.5 1.8L12 18l-1.8-5.4L4.7 10.8 10.2 9 12 3.5Z"/><path d="M19 15.5v3M17.5 17h3"/></svg>
+              </span>
+              <div class="row__text">
+                <div class="row__title">Enable AI polish <span class="chip chip--green">Recommended</span></div>
+                <div class="row__desc">When off, ZeroKeys only applies lightweight rule-based cleanup.</div>
+              </div>
+              <div class="row__control">
+                <label class="toggle"><input type="checkbox" id="polishToggle" checked aria-label="Enable AI polish" /><span class="toggle__track"><span class="toggle__knob"></span></span></label>
+              </div>
+            </div>
+          </div>
+
+          <div class="polish-body" id="polishBody">
+            <div class="group-label"><b>Engine</b><span>How the model runs</span></div>
+            <div class="mode-grid" id="modeGrid" role="group" aria-label="Polish engine">
+              <button class="mode is-selected" type="button" data-mode="auto" aria-pressed="true">
+                <span class="mode__top">
+                  <span class="mode__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3.5 5.5 13.5h5.2L9.8 20.5l7.7-10.4h-5.4L13 3.5Z"/></svg></span>
+                  <span class="mode__name">Auto <em class="mini-tag">Recommended</em></span>
+                  <span class="mode__radio" aria-hidden="true"></span>
+                </span>
+                <span class="mode__desc">Use Ollama if it's running, otherwise fall back to the built-in engine.</span>
+              </button>
+
+              <button class="mode" type="button" data-mode="ollama" aria-pressed="false">
+                <span class="mode__top">
+                  <span class="mode__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4.5" width="16" height="6.4" rx="2"/><rect x="4" y="13.1" width="16" height="6.4" rx="2"/><path d="M7.5 7.7h.01M7.5 16.3h.01"/></svg></span>
+                  <span class="mode__name">Ollama</span>
+                  <span class="mode__radio" aria-hidden="true"></span>
+                </span>
+                <span class="mode__desc">Use models served by your local Ollama install. Pulled automatically if missing.</span>
+              </button>
+
+              <button class="mode" type="button" data-mode="bundled" aria-pressed="false">
+                <span class="mode__top">
+                  <span class="mode__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="M4 7.5 12 12l8-4.5M12 12v9"/></svg></span>
+                  <span class="mode__name">Bundled</span>
+                  <span class="mode__radio" aria-hidden="true"></span>
+                </span>
+                <span class="mode__desc">Run the model directly in ZeroKeys with llama.cpp — no extra software needed.</span>
+              </button>
+
+              <button class="mode" type="button" data-mode="off" aria-pressed="false">
+                <span class="mode__top">
+                  <span class="mode__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/></svg></span>
+                  <span class="mode__name">Off</span>
+                  <span class="mode__radio" aria-hidden="true"></span>
+                </span>
+                <span class="mode__desc">Skip the LLM entirely. Only fast rule-based cleanup runs.</span>
+              </button>
+            </div>
+
+            <div class="group-label"><b>Model</b><span>All local · downloaded on first use</span></div>
+            <div class="model-grid" id="modelGrid" role="group" aria-label="Polish model">
+              <button class="choice is-selected" type="button" data-model="phi3:mini" aria-pressed="true">
+                <span class="choice__dot" aria-hidden="true"></span>
+                <span class="choice__txt"><span class="choice__name">Phi-3 Mini</span><span class="choice__sub">~2 GB · Smart default</span></span>
+                <span class="choice__tag">Default</span>
+              </button>
+              <button class="choice" type="button" data-model="llama3.2:1b" aria-pressed="false">
+                <span class="choice__dot" aria-hidden="true"></span>
+                <span class="choice__txt"><span class="choice__name">Llama 3.2 1B</span><span class="choice__sub">~1.3 GB · Fastest polish</span></span>
+                <span class="choice__tag">Light</span>
+              </button>
+              <button class="choice" type="button" data-model="llama3.2:3b" aria-pressed="false">
+                <span class="choice__dot" aria-hidden="true"></span>
+                <span class="choice__txt"><span class="choice__name">Llama 3.2 3B</span><span class="choice__sub">~2 GB · Better writing</span></span>
+                <span class="choice__tag">Balanced</span>
+              </button>
+              <button class="choice" type="button" data-model="gemma2:2b" aria-pressed="false">
+                <span class="choice__dot" aria-hidden="true"></span>
+                <span class="choice__txt"><span class="choice__name">Gemma 2 2B</span><span class="choice__sub">~1.6 GB · Ollama only</span></span>
+                <span class="choice__tag">Ollama</span>
+              </button>
+            </div>
+            <p class="polish-note" id="polishNote"></p>
+          </div>
+
+          <div class="callout">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 5 6v5.5c0 4.2 2.8 7.4 7 9 4.2-1.6 7-4.8 7-9V6l-7-2.5Z"/><path d="m9.3 12 1.9 1.9 3.6-3.8"/></svg>
+            <div><b>Private by design.</b> Polishing runs entirely on this PC — nothing is uploaded.</div>
+          </div>
+        </section>
+
+        <!-- ---------- ABOUT ---------- -->
+        <section class="panel" id="panel-about" role="tabpanel">
+          <span class="panel__eyebrow">About</span>
+          <h2 class="panel__title">ZeroKeys</h2>
+          <p class="panel__lede">Offline voice dictation for Windows. Don't type — just speak.</p>
+
+          <div class="hero-card">
+            <span class="brand__mark brand__mark--lg" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15a4 4 0 0 0 4-4V7a4 4 0 0 0-8 0v4a4 4 0 0 0 4 4Z"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/></svg>
+            </span>
+            <div class="hero-card__txt">
+              <div class="hero-card__name">ZeroKeys <span class="chip chip--green">v1.0 · UI preview</span></div>
+              <p>Press a hotkey, speak naturally, and your words appear at the cursor — in any app.</p>
+            </div>
+            <div class="hero-card__links">
+              <button class="btn btn--ghost btn--sm" type="button">zerokeys.in ↗</button>
+              <button class="btn btn--ghost btn--sm" type="button">GitHub ↗</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card__head">Local data <span>~\.dictation</span></div>
+            <div class="file-row">
+              <span class="file-row__name">Preferences</span>
+              <code>config.json</code>
+              <span class="file-row__desc">Hotkey, model, polish and overlay position</span>
+            </div>
+            <div class="file-row">
+              <span class="file-row__name">Learned words</span>
+              <code>dict.json</code>
+              <span class="file-row__desc">Vocabulary collected from your dictations</span>
+            </div>
+            <div class="file-row">
+              <span class="file-row__name">Polish models</span>
+              <code>models/</code>
+              <span class="file-row__desc">Downloaded GGUF models for local LLM polishing</span>
+            </div>
+          </div>
+
+          <div class="card card--danger">
+            <div class="row">
+              <span class="row__icon row__icon--danger" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7h15M9.5 7V5h5v2M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5"/></svg>
+              </span>
+              <div class="row__text">
+                <div class="row__title">Uninstall ZeroKeys</div>
+                <div class="row__desc">Deletes settings, learned words, downloaded models and the startup entry. Installed files are removed from Windows.</div>
+              </div>
+              <div class="row__control">
+                <button class="btn btn--danger" type="button" id="uninstallBtn">Uninstall…</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <footer class="footer">
+        <span class="footer__note" id="saveNote">Changes apply when you save. The speech model may need a restart.</span>
+        <button class="btn btn--ghost" type="button" id="cancelBtn">Cancel</button>
+        <button class="btn btn--primary" type="button" id="saveBtn">Save changes</button>
+      </footer>
+    </section>
+  </div>
+
+  <p class="under">UI plan · 02 — Settings window · 980 × 700 · bright glass theme · light + dark toggle · pairs with <code>overlay.html</code></p>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 12.6 4.2 4.2 8.8-9.4"/></svg>
+  <span id="toastText">Settings saved</span>
+</div>
+<script>
+(function () {
+  'use strict';
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  /* ---------- sidebar navigation ---------- */
+  var navItems = $$('.nav__item');
+  var panels = $$('.panel');
+  var scrollEl = $('.scroll');
+  function openPanel(name) {
+    navItems.forEach(function (b) {
+      var on = b.dataset.panel === name;
+      b.classList.toggle('is-active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    panels.forEach(function (p) { p.classList.toggle('is-active', p.id === 'panel-' + name); });
+    scrollEl.scrollTop = 0;
+  }
+  navItems.forEach(function (b) { b.addEventListener('click', function () { openPanel(b.dataset.panel); }); });
+
+  /* ---------- transcription ---------- */
+  var MODELS = {
+    'tiny.en':          { size: '75 MB',   speed: 'Fastest',       lang: 'English only', multi: false },
+    'base.en':          { size: '145 MB',  speed: 'Fast',          lang: 'English only', multi: false },
+    'small.en':         { size: '480 MB',  speed: 'Balanced',      lang: 'English only', multi: false },
+    'medium.en':        { size: '1.5 GB',  speed: 'Accurate',      lang: 'English only', multi: false },
+    'tiny':             { size: '75 MB',   speed: 'Fastest',       lang: 'Multilingual', multi: true },
+    'base':             { size: '145 MB',  speed: 'Fast',          lang: 'Multilingual', multi: true },
+    'small':            { size: '480 MB',  speed: 'Balanced',      lang: 'Multilingual', multi: true },
+    'medium':           { size: '1.5 GB',  speed: 'Accurate',      lang: 'Multilingual', multi: true },
+    'large-v3':         { size: '3.1 GB',  speed: 'Most accurate', lang: 'Multilingual', multi: true },
+    'distil-small.en':  { size: '~170 MB', speed: 'Fast',          lang: 'English only', multi: false },
+    'distil-medium.en': { size: '~800 MB', speed: 'Balanced',      lang: 'English only', multi: false },
+    'distil-large-v3':  { size: '~1.5 GB', speed: 'Accurate',      lang: 'English only', multi: false }
+  };
+  var modelSelect = $('#modelSelect');
+  var modelMeta = $('#modelMeta');
+  var langWarn = $('#langWarn');
+
+  function getSeg(group) {
+    var b = $('[data-seg="' + group + '"][aria-pressed="true"]');
+    return b ? b.dataset.value : '';
+  }
+  function setSeg(group, value) {
+    $$('[data-seg="' + group + '"]').forEach(function (b) {
+      b.setAttribute('aria-pressed', b.dataset.value === value ? 'true' : 'false');
+    });
+  }
+  function refreshModelUI() {
+    var info = MODELS[modelSelect.value] || { size: '—', speed: '—', lang: '—', multi: false };
+    modelMeta.innerHTML =
+      '<span class="chip ' + (info.multi ? 'chip--teal' : 'chip--green') + '">' + info.lang + '</span>' +
+      '<span class="chip">' + info.size + '</span>' +
+      '<span class="chip">' + info.speed + '</span>' +
+      '<span class="meta__note">Downloaded once · runs offline</span>';
+    var lang = getSeg('lang');
+    langWarn.hidden = !(lang !== 'en' && lang !== 'auto' && /\.en$/.test(modelSelect.value));
+  }
+  modelSelect.addEventListener('change', refreshModelUI);
+  $('#langSeg').addEventListener('click', function (e) {
+    var b = e.target.closest('button[data-value]');
+    if (!b) return;
+    setSeg('lang', b.dataset.value);
+    refreshModelUI();
+    markDirty();
+  });
+
+  /* ---------- input: hotkey keycaps + mic meter ---------- */
+  var hotkeySelect = $('#hotkeySelect');
+  var hotkeyPreview = $('#hotkeyPreview');
+  function refreshHotkey() {
+    hotkeyPreview.innerHTML = hotkeySelect.value.split('+').map(function (k, i) {
+      return (i ? '<span class="keycap keycap--plus">+</span>' : '') + '<span class="keycap">' + k + '</span>';
+    }).join('');
+  }
+  hotkeySelect.addEventListener('change', refreshHotkey);
+
+  var meter = $('#meter');
+  for (var i = 0; i < 16; i++) {
+    var bar = document.createElement('i');
+    bar.style.animationDelay = '-' + (((i * 37) % 90) / 100).toFixed(2) + 's';
+    bar.style.animationDuration = (0.7 + ((i * 29) % 50) / 100).toFixed(2) + 's';
+    meter.appendChild(bar);
+  }
+
+  /* ---------- AI polish ---------- */
+  var polishToggle = $('#polishToggle');
+  var polishBody = $('#polishBody');
+  var modeGrid = $('#modeGrid');
+  var modelGrid = $('#modelGrid');
+  var polishNote = $('#polishNote');
+  var gemmaBtn = $('.choice[data-model="gemma2:2b"]');
+  var NOTES = {
+    auto: 'Tries Ollama first, then falls back to the built-in engine.',
+    ollama: 'Requires a local Ollama install; missing models are pulled automatically on first use.',
+    bundled: 'Uses the built-in llama.cpp engine — no extra software needed.',
+    off: 'No LLM is used — only fast rule-based cleanup runs.'
+  };
+  function getMode() { var b = $('.mode.is-selected'); return b ? b.dataset.mode : 'auto'; }
+  function getModel() { var b = $('.choice.is-selected'); return b ? b.dataset.model : 'phi3:mini'; }
+  function setMode(v) {
+    $$('.mode').forEach(function (b) {
+      var on = b.dataset.mode === v;
+      b.classList.toggle('is-selected', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    refreshPolish();
+  }
+  function setModel(v) {
+    $$('.choice').forEach(function (b) {
+      var on = b.dataset.model === v;
+      b.classList.toggle('is-selected', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
+  function refreshPolish() {
+    var mode = getMode();
+    gemmaBtn.disabled = (mode === 'bundled');
+    if (mode === 'bundled' && getModel() === 'gemma2:2b') setModel('phi3:mini');
+    if (mode === 'bundled') gemmaBtn.title = 'Gemma 2 2B is only available through Ollama';
+    else gemmaBtn.removeAttribute('title');
+    modelGrid.classList.toggle('is-off', mode === 'off');
+    polishBody.classList.toggle('is-off', !polishToggle.checked);
+    polishBody.inert = !polishToggle.checked;
+    polishNote.textContent = NOTES[mode] || '';
+  }
+  modeGrid.addEventListener('click', function (e) {
+    var b = e.target.closest('.mode');
+    if (!b) return;
+    setMode(b.dataset.mode);
+    markDirty();
+  });
+  modelGrid.addEventListener('click', function (e) {
+    var b = e.target.closest('.choice');
+    if (!b || b.disabled) return;
+    setModel(b.dataset.model);
+    markDirty();
+  });
+  polishToggle.addEventListener('change', function () { refreshPolish(); markDirty(); });
+
+  /* ---------- dirty state, save, cancel, toast ---------- */
+  var noteEl = $('#saveNote');
+  var saveBtn = $('#saveBtn');
+  var cancelBtn = $('#cancelBtn');
+  var toast = $('#toast');
+  var toastText = $('#toastText');
+  var DEFAULT_NOTE = 'Changes apply when you save. The speech model may need a restart.';
+  var dirty = false;
+
+  function setDirty(v) {
+    dirty = v;
+    noteEl.textContent = v ? 'Unsaved changes — save to apply.' : DEFAULT_NOTE;
+    noteEl.classList.toggle('is-dirty', v);
+  }
+  function markDirty() { setDirty(true); }
+
+  scrollEl.addEventListener('change', function (e) {
+    if (e.target.matches('input[type="checkbox"], select')) markDirty();
+  });
+
+  var toastTimer = null;
+  function showToast(msg, warn) {
+    toastText.textContent = msg;
+    toast.classList.toggle('toast--warn', !!warn);
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 2300);
+  }
+
+  function readState() {
+    var active = $('.nav__item.is-active');
+    return {
+      toggles: $$('.scroll input[type="checkbox"]').map(function (c) { return c.checked; }),
+      selects: $$('.scroll select').map(function (s) { return s.value; }),
+      lang: getSeg('lang'),
+      mode: getMode(),
+      model: getModel(),
+      panel: active ? active.dataset.panel : 'general'
+    };
+  }
+  function applyState(s) {
+    $$('.scroll input[type="checkbox"]').forEach(function (c, i) { c.checked = s.toggles[i]; });
+    $$('.scroll select').forEach(function (sl, i) { sl.value = s.selects[i]; });
+    setSeg('lang', s.lang);
+    setMode(s.mode);
+    setModel(s.model);
+    refreshModelUI();
+    refreshHotkey();
+    refreshPolish();
+    openPanel(s.panel);
+  }
+
+  var snapshot = null;
+
+  saveBtn.addEventListener('click', function () {
+    snapshot = readState();
+    setDirty(false);
+    saveBtn.classList.add('is-saved');
+    saveBtn.textContent = 'Saved ✓';
+    setTimeout(function () {
+      saveBtn.classList.remove('is-saved');
+      saveBtn.textContent = 'Save changes';
+    }, 1500);
+    showToast('Settings saved');
+  });
+
+  cancelBtn.addEventListener('click', function () {
+    if (snapshot) applyState(snapshot);
+    setDirty(false);
+    showToast('Changes discarded', true);
+  });
+
+  $('#uninstallBtn').addEventListener('click', function () {
+    showToast('Preview only — nothing was removed', true);
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      saveBtn.click();
+    }
+  });
+
+  /* ---------- init ---------- */
+  refreshModelUI();
+  refreshHotkey();
+  refreshPolish();
+  setDirty(false);
+  var hash = (location.hash || '').replace('#', '');
+  if (hash && panels.some(function (p) { return p.id === 'panel-' + hash; })) openPanel(hash);
+  snapshot = readState();
+})();
+
+(function () {
+  var btn = document.getElementById('themeToggle');
+  var light = document.getElementById('theme-light');
+  function apply(theme) {
+    document.documentElement.dataset.theme = theme;
+    if (light) light.disabled = (theme === 'dark');
+    if (btn) {
+      btn.setAttribute('aria-pressed', theme === 'dark' ? 'true' : 'false');
+      btn.setAttribute('aria-label', theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+      btn.title = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+    }
+    try { localStorage.setItem('zk-theme', theme); } catch (e) {}
+  }
+  apply(document.documentElement.dataset.theme || 'light');
+  if (btn) btn.addEventListener('click', function () {
+    apply(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+})();
+</script>
+</body>
+</html>
