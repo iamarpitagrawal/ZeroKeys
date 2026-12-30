@@ -1627,7 +1627,7 @@ def make_tray_icon():
 # Product constants shared by the overlay, tray and settings UI
 # ---------------------------------------------------------------------------
 
-APP_VERSION = '1.0.0'
+APP_VERSION = '2.0.0'
 WEBSITE_URL = 'https://zerokeys.in'
 GITHUB_URL = 'https://github.com/iamarpitagrawal/ZeroKeys'
 

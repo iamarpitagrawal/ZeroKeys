@@ -160,7 +160,7 @@ Section "ZeroKeys (required)" SecMain
   WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZeroKeys" \\
                 "DisplayIcon" "$INSTDIR\\ZeroKeys.exe"
   WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZeroKeys" \\
-                "DisplayVersion" "1.0.0"
+                "DisplayVersion" "2.0.0"
   WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZeroKeys" \\
                 "NoModify" 1
   WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ZeroKeys" \\
