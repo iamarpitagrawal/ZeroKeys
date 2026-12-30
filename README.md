@@ -18,7 +18,7 @@
   <br />
 
   <p>
-    A voice dictation overlay for <b>Windows</b>. Press a hotkey, speak naturally, and your words appear at the cursor — in any app. <b>100% offline. No cloud. No accounts.</b>
+    A voice dictation overlay for <b>Windows</b>. Press a hotkey, speak naturally, and your words appear at the cursor — in any app. <b>100% offline by default. No accounts.</b> Or bring your own local or cloud transcription connector.
   </p>
 </div>
 
@@ -33,12 +33,14 @@
 | Feature | What it does |
 |---|---|
 | &#x1F3A4; **Live Waveform** | Real-time audio visualization — dances when you speak, flat when silent |
-| &#x2728; **AI Text Polish** | Removes filler words ("um", "uh"), fixes punctuation & capitalization. Optionally runs through a local LLM |
-| &#x1F4CB; **Auto-Paste** | Text lands at your cursor instantly via simulated keystrokes — or copy to clipboard, your choice |
+| &#x26A1; **Live Transcription** | Speech is transcribed in chunks while you talk — works with every Whisper model and Shruti, in English and Hindi, so only the last phrase is left when you stop |
+| &#x2728; **AI Text Polish** | Removes filler words ("um", "uh"), fixes punctuation & capitalization. Optionally runs through a local LLM, with a live check that tells you whether that model is already on your PC |
+| &#x1F4CB; **Auto-Paste** | Text lands at your cursor instantly via simulated keystrokes — the overlay never takes your keyboard, so it pastes where you were typing even after a long transcription, or copy to clipboard, your choice |
 | &#x1F310; **99+ Languages** | Choose a fast English-only model or a multilingual model that auto-detects the language |
+| &#x1F50C; **Custom Connector** | Point transcription at any OpenAI-compatible endpoint — a local server (faster-whisper-server, Speaches, whisper.cpp) or a cloud API (OpenAI, Groq) — with your own URL, model and API key |
 | &#x2328;&#xFE0F; **Customizable Hotkeys** | Alt+X by default. Change anytime in Settings — takes effect immediately, no restart needed |
 | &#x1FA9F; **System Tray** | Minimizes to tray. Left-click to toggle overlay, right-click for settings, mic toggle, or exit |
-| &#x1F512; **100% Offline** | Your voice never leaves your machine. No internet required (except initial model download) |
+| &#x1F512; **100% Offline by Default** | Built-in models run fully on your machine — your voice never leaves your PC. The optional custom connector is off by default and only sends audio to the endpoint you configure |
 
 <br />
 
@@ -61,7 +63,7 @@ Grab the latest installer from the **[Releases page](https://github.com/iamarpit
 | &#x1F9E0; **RAM** | 2 GB (4 GB recommended for multilingual / large models) |
 | &#x1F5C4;&#xFE0F; **Disk** | 500 MB for base model, up to 3 GB for large-v3 |
 | &#x2699;&#xFE0F; **CPU** | Any x64 processor (AVX2 support recommended) |
-| &#x1F310; **Internet** | Required only for initial model download |
+| &#x1F310; **Internet** | Required only for initial model download (or a cloud connector, if you enable one) |
 
 <br />
 
@@ -93,7 +95,24 @@ The installer will be at `dist\ZeroKeys_Setup.exe`.
                             Text appears at your cursor
 ```
 
-The overlay shows a live waveform while you speak. Audio is captured in a background thread — no UI freezing.
+The overlay shows a live waveform and a running word count while you speak. Audio is captured in a background thread and transcribed in chunks as you talk, so long dictation never waits for the whole recording to decode at the end.
+
+**Compact mode:** click the pill's body to collapse it into a small mic circle that stays on screen; click the circle to bring the pill back. The circle reflects the current state (recording / processing / done) and its position and collapsed state are remembered between sessions.
+
+### Custom connector (local or cloud)
+
+In **Settings → Transcription** you can switch the transcription source from **Built-in model** to **Custom connector**. ZeroKeys then sends 16 kHz mono WAV audio to any OpenAI-compatible `POST /audio/transcriptions` endpoint (multipart form with `file`, optional `model`, `language` and `response_format=json`):
+
+- **Local server** — e.g. `faster-whisper-server`, Speaches or a local proxy on `http://localhost:8000`. Host and port are enough; `/v1/audio/transcriptions` is added automatically, and loopback/LAN hosts bypass the system proxy.
+- **Cloud API** — e.g. `https://api.openai.com/v1/audio/transcriptions` or Groq. Your API key is sent as `Authorization: Bearer …` and stored only in `config.json` on this PC.
+
+Live transcription works with connectors too (short chunks while you speak) and can be turned off to upload the whole recording in a single request on stop. Built-in models stay available offline; a connector never triggers a model download, and switching back to a built-in model loads it as usual. Use **Test connection** to send a short silent probe before saving.
+
+A small **refresh circle** beside the connector fields answers automatically: it turns **green** when the endpoint replies (a `401` or `404` still proves the server is there) and **red** when it cannot be reached at all. Click it to check again.
+
+### AI polish model check
+
+**Settings → AI Polish** validates the model it would polish with, the same way the Transcription tab validates speech models. The status line tells you whether the model is already on this PC (`Pulled · ready`, `Downloaded`), still needs a one-time download (`Not pulled`, `Not downloaded`), or cannot be used (`Ollama unavailable`), and it shows live progress while a pull or download is running. The refresh circle next to it re-checks on demand.
 
 <br />
 
@@ -101,7 +120,7 @@ The overlay shows a live waveform while you speak. Audio is captured in a backgr
 
 | Component | Library |
 |---|---|
-| Speech-to-text | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) |
+| Speech-to-text | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) + [Shruti](https://huggingface.co/udgamlabs/Shruti-ONNX) Hindi/Hinglish model (ONNX Runtime); optional custom connector via OpenAI-compatible HTTP (`urllib`) |
 | UI | [customtkinter](https://github.com/TomSchimansky/CustomTkinter) |
 | Audio capture | [sounddevice](https://python-sounddevice.readthedocs.io/) |
 | System tray | [pystray](https://pypi.org/project/pystray/) |
