@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ZeroKeys — offline voice dictation for Windows (overlay + tray + settings)."""
 
-import sys, os, json, time, ctypes, re, subprocess, threading, math, webbrowser, tkinter as tk, winreg
+import sys, os, json, time, ctypes, re, subprocess, threading, math, struct, uuid, io, wave, socket, webbrowser, tkinter as tk, winreg
+import urllib.request, urllib.parse, urllib.error, socket
 import tkinter.font as tkfont
 import ctypes.wintypes
 from tkinter import messagebox as mb
@@ -87,8 +88,376 @@ DEFAULT_CONFIG = {
     'device': None, 'ontop': True, 'aggressive_clean': False,
     'polish_enabled': False, 'polish_mode': 'auto',
     'polish_model': 'phi3:mini', 'autostart': False,
-    'overlay_x': None, 'overlay_y': None, 'theme': 'light',
+    'overlay_x': None, 'overlay_y': None, 'overlay_collapsed': False, 'theme': 'light',
+    # Custom transcription connector: 'builtin' uses the local model above,
+    # 'custom' sends audio to an OpenAI-compatible endpoint (local or cloud).
+    'connector_mode': 'builtin', 'connector_kind': 'local',
+    'connector_provider': 'custom', 'connector_url': '', 'connector_model': '',
+    'connector_api_key': '', 'connector_live': True,
 }
+
+CONNECTOR_MODES = ('builtin', 'custom')
+CONNECTOR_KINDS = ('local', 'cloud')
+CONNECTOR_PROBE_S = 0.5
+CONNECTOR_TEST_TIMEOUT = 20.0
+
+# Preset OpenAI-compatible transcription providers.  Picking one fills the
+# endpoint URL automatically; 'custom' leaves the URL field free for manual entry.
+CONNECTOR_PROVIDERS = (
+    ('custom', 'Custom (enter URL below)', ''),
+    ('openai', 'OpenAI', 'https://api.openai.com/v1/audio/transcriptions'),
+    ('groq', 'Groq', 'https://api.groq.com/openai/v1/audio/transcriptions'),
+)
+CONNECTOR_PROVIDER_KEYS = {p[0] for p in CONNECTOR_PROVIDERS}
+
+
+def _cfg_get(cfg, key, default=None):
+    """Read a config key from a Config wrapper or a plain dict of tests."""
+    try:
+        return cfg[key]
+    except Exception:
+        pass
+    try:
+        return cfg.data.get(key, default)
+    except Exception:
+        return default
+
+
+def _connector_active(cfg):
+    return str(_cfg_get(cfg, 'connector_mode', 'builtin') or 'builtin') == 'custom'
+
+
+def _connector_kind(cfg):
+    kind = str(_cfg_get(cfg, 'connector_kind', 'local') or 'local')
+    return kind if kind in CONNECTOR_KINDS else 'local'
+
+
+def _connector_live(cfg):
+    return bool(_cfg_get(cfg, 'connector_live', True))
+
+
+def _normalize_connector_url(url):
+    """Trim a user-entered endpoint and fill in the standard path when missing."""
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except Exception:
+        return raw
+    if parts.scheme not in ('http', 'https') or not parts.netloc:
+        return raw
+    path = parts.path.rstrip('/')
+    if not path:
+        path = '/v1/audio/transcriptions'
+    elif path.endswith('/v1'):
+        path = path + '/audio/transcriptions'
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ''))
+
+
+def _validate_connector_url(url):
+    """Return (ok, normalized_url, error_message)."""
+    norm = _normalize_connector_url(url)
+    if not norm:
+        return False, '', 'Enter an endpoint URL'
+    if any(ch.isspace() for ch in norm):
+        return False, norm, 'URL must not contain spaces'
+    try:
+        parts = urllib.parse.urlsplit(norm)
+        _ = parts.port  # raises ValueError on a malformed port
+    except Exception:
+        return False, norm, 'Invalid URL'
+    if parts.scheme not in ('http', 'https'):
+        return False, norm, 'URL must start with http:// or https://'
+    if not parts.hostname:
+        return False, norm, 'URL must include a host name'
+    return True, norm, ''
+
+
+def _connector_ready(cfg):
+    if not _connector_active(cfg):
+        return False
+    ok, _norm, _err = _validate_connector_url(_cfg_get(cfg, 'connector_url', ''))
+    return ok
+
+
+def _connector_params(cfg):
+    lang = str(_cfg_get(cfg, 'lang', 'en') or '')
+    return {
+        'url': _cfg_get(cfg, 'connector_url', ''),
+        'model': _cfg_get(cfg, 'connector_model', ''),
+        'api_key': _cfg_get(cfg, 'connector_api_key', ''),
+        'lang': lang if lang in ('en', 'hi') else '',
+    }
+
+
+def _connector_host(url):
+    """Host name of a connector URL, or '' when it cannot be parsed."""
+    try:
+        ok, norm, _err = _validate_connector_url(url)
+        if not ok:
+            return ''
+        return urllib.parse.urlsplit(norm).hostname or ''
+    except Exception:
+        return ''
+
+
+def _connector_display(cfg):
+    """Short label for the active connector (model name, else host, else 'Custom')."""
+    model = str(_cfg_get(cfg, 'connector_model', '') or '').strip()
+    if model:
+        return model
+    host = _connector_host(_cfg_get(cfg, 'connector_url', ''))
+    return host or 'Custom connector'
+
+
+def _privacy_summary(mode, kind, url):
+    """Copy for the privacy card/callout: (title, short, lead, body, kind)."""
+    if mode != 'custom':
+        return ('100% local', 'Your voice and text never leave this PC.',
+                'Private by default.',
+                'Audio is transcribed on this PC — nothing is uploaded. Saving a new speech '
+                'model downloads it if needed, shows progress on top, then switches right away.',
+                'info')
+    host = _connector_host(url)
+    short_host = host or 'your endpoint'
+    if len(short_host) > 30:
+        short_host = short_host[:27].rstrip('.') + '…'
+    if kind == 'cloud':
+        return ('Cloud connector', f'Audio is uploaded to {short_host} for transcription.',
+                'Audio leaves this PC.',
+                f'Audio is uploaded to {short_host} for transcription. Only use a provider you '
+                'trust — your API key is stored in plain text in config.json on this PC.',
+                'warn')
+    if host in ('localhost', '127.0.0.1', '::1', '0.0.0.0'):
+        return ('Local endpoint', 'Audio goes to a server running on this PC.',
+                'Local endpoint.',
+                f'Audio is sent to {short_host} on this PC — it does not leave your machine.',
+                'info')
+    return ('Local network', f'Audio goes to {short_host} on your network.',
+            'Local endpoint.',
+            f'Audio is sent to {short_host}. Nothing is uploaded to the internet by ZeroKeys.',
+            'info')
+
+
+class ConnectorError(RuntimeError):
+    pass
+
+
+def _pcm16_wav(audio):
+    """Encode mono float32 16 kHz samples as a 16-bit PCM WAV byte string."""
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size:
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+        pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype('<i2')
+    else:
+        pcm = np.empty(0, dtype='<i2')
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def _encode_multipart(fields, files):
+    boundary = '----ZeroKeys' + uuid.uuid4().hex
+    out = bytearray()
+    for key, val in fields.items():
+        if val is None or val == '':
+            continue
+        out += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                % (boundary, key, val)).encode('utf-8')
+    for key, (filename, ctype, data) in files.items():
+        out += ('--%s\r\nContent-Disposition: form-data; name="%s"; filename="%s"\r\n'
+                'Content-Type: %s\r\n\r\n' % (boundary, key, filename, ctype)).encode('utf-8')
+        out += data
+        out += b'\r\n'
+    out += ('--%s--\r\n' % boundary).encode('ascii')
+    return bytes(out), 'multipart/form-data; boundary=' + boundary
+
+
+def _connector_bypass_proxy(host):
+    """Loopback and private-LAN endpoints should never go through a system proxy."""
+    h = str(host or '').lower().strip('[]')
+    if not h:
+        return False
+    if h in ('localhost', '::1', '0.0.0.0'):
+        return True
+    if h.endswith('.localhost') or h.endswith('.local'):
+        return True
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(h)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except Exception:
+        return h.startswith('127.')
+
+
+def _connector_error_detail(raw):
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw or '')
+    text = text.strip()
+    if not text:
+        return ''
+    try:
+        j = json.loads(text)
+    except Exception:
+        j = None
+    if isinstance(j, dict):
+        err = j.get('error')
+        if isinstance(err, dict):
+            msg = err.get('message') or err.get('detail') or ''
+            if msg:
+                return ' '.join(str(msg).split())[:240]
+        elif err:
+            return ' '.join(str(err).split())[:240]
+        for key in ('message', 'detail', 'error_description'):
+            if j.get(key):
+                return ' '.join(str(j[key]).split())[:240]
+    return ' '.join(text.split())[:240]
+
+
+def connector_transcribe(audio, *, url, model='', api_key='', lang='', timeout=None):
+    """Transcribe `audio` (16 kHz mono float32) through a custom HTTP endpoint.
+
+    Speaks the OpenAI-compatible /audio/transcriptions protocol (multipart WAV
+    upload, JSON response with a "text" field). Raises ConnectorError with a
+    readable message on any failure.
+    """
+    ok, endpoint, err = _validate_connector_url(url)
+    if not ok:
+        raise ConnectorError(err)
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return ''
+    if timeout is None:
+        secs = arr.size / 16000.0
+        timeout = max(60.0, min(900.0, 45.0 + 2.0 * secs))
+    fields = {'response_format': 'json'}
+    model = str(model or '').strip()
+    if model:
+        fields['model'] = model
+    lang = str(lang or '').strip()
+    if lang in ('en', 'hi'):
+        fields['language'] = lang
+    wav = _pcm16_wav(arr)
+    body, ctype = _encode_multipart(fields, {'file': ('audio.wav', 'audio/wav', wav)})
+    headers = {
+        'Content-Type': ctype,
+        'Content-Length': str(len(body)),
+        'Accept': 'application/json',
+        'User-Agent': 'ZeroKeys/1.0',
+    }
+    key = str(api_key or '').strip()
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+        try:
+            if urllib.parse.urlsplit(endpoint).hostname.lower().endswith('.openai.azure.com'):
+                headers['api-key'] = key
+        except Exception:
+            pass
+    req = urllib.request.Request(endpoint, data=body, headers=headers, method='POST')
+    host = urllib.parse.urlsplit(endpoint).hostname or ''
+    opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              if _connector_bypass_proxy(host) else urllib.request.build_opener())
+    try:
+        with opener.open(req, timeout=float(timeout)) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        detail = ''
+        try:
+            detail = _connector_error_detail(e.read())
+        except Exception:
+            pass
+        msg = 'Endpoint returned HTTP %s' % e.code
+        if detail:
+            msg += ': ' + detail
+        raise ConnectorError(msg) from e
+    except urllib.error.URLError as e:
+        reason = getattr(e, 'reason', e)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            raise ConnectorError('Endpoint timed out after %gs' % float(timeout)) from e
+        raise ConnectorError('Could not reach endpoint: %s' % reason) from e
+    except (TimeoutError, socket.timeout) as e:
+        raise ConnectorError('Endpoint timed out after %gs' % float(timeout)) from e
+    except OSError as e:
+        raise ConnectorError('Connector request failed: %s' % e) from e
+    except Exception as e:
+        raise ConnectorError('Connector request failed: %s' % e) from e
+    text = raw.decode('utf-8', 'replace').strip()
+    if not text:
+        return ''
+    try:
+        data = json.loads(text)
+    except Exception:
+        return text  # some servers reply with plain text even for response_format=json
+    if isinstance(data, str):
+        return data.strip()
+    if isinstance(data, dict):
+        val = data.get('text')
+        if isinstance(val, str):
+            return val.strip()
+        err_obj = data.get('error')
+        if err_obj:
+            msg = err_obj.get('message') if isinstance(err_obj, dict) else str(err_obj)
+            raise ConnectorError('Connector returned an error: %s' % (msg or 'unknown'))
+        for alt in ('transcript', 'result'):
+            if isinstance(data.get(alt), str):
+                return data[alt].strip()
+        return ''
+    return ''
+
+
+def connector_selftest(url, model='', api_key='', lang='', timeout=20.0):
+    """Send a short silent clip through the endpoint; returns (ok, message, seconds)."""
+    t0 = time.monotonic()
+    try:
+        connector_transcribe(np.zeros(int(CONNECTOR_PROBE_S * 16000), dtype=np.float32),
+                             url=url, model=model, api_key=api_key, lang=lang, timeout=timeout)
+    except Exception as e:
+        return False, str(e), time.monotonic() - t0
+    return True, '', time.monotonic() - t0
+
+
+def conn_models_probe(url, api_key='', timeout=6.0):
+    """Quick live check for an OpenAI-compatible endpoint: GET /v1/models.
+
+    Any HTTP reply proves the endpoint is reachable, so a 401 or 404 counts as
+    live; only connection-level failures are offline. Returns (live, detail, seconds).
+    """
+    t0 = time.monotonic()
+    ok, norm, err = _validate_connector_url(url)
+    if not ok:
+        return False, err or 'Enter an endpoint URL', 0.0
+    parts = urllib.parse.urlsplit(norm)
+    root = urllib.parse.urlunsplit((parts.scheme, parts.netloc, '/v1/models', '', ''))
+    headers = {'Accept': 'application/json', 'User-Agent': 'ZeroKeys/1.0'}
+    key = str(api_key or '').strip()
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    req = urllib.request.Request(root, headers=headers, method='GET')
+    opener = (urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              if _connector_bypass_proxy(parts.hostname) else urllib.request.build_opener())
+    try:
+        with opener.open(req, timeout=float(timeout)) as resp:
+            resp.read(2048)
+        live, detail = True, ''
+    except urllib.error.HTTPError as e:
+        live, detail = True, 'HTTP %s' % e.code
+    except urllib.error.URLError as e:
+        reason = getattr(e, 'reason', e)
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            live, detail = False, 'timed out'
+        else:
+            live, detail = False, 'could not reach %s' % (parts.hostname or 'endpoint')
+    except (TimeoutError, socket.timeout):
+        live, detail = False, 'timed out'
+    except OSError as e:
+        live, detail = False, str(e) or 'could not connect'
+    except Exception as e:
+        live, detail = False, str(e)
+    return live, detail, time.monotonic() - t0
 
 HOTKEY_PRESETS = {
     'Alt+X': (0x0001, 0x58),
@@ -156,10 +525,30 @@ class Config:
                         self.data[k] = d[k]
             except:
                 self.save()
-        # English-only models cannot speak हिन्दी or auto-detect: keep the saved
-        # language coherent with the model (older configs may hold lang=auto/hi).
-        if not _model_is_multilingual(self.data.get('model')):
-            self.data['lang'] = 'en'
+        # Custom connector settings: normalise types and drop a broken/empty
+        # custom selection back to the built-in model so startup stays usable.
+        d = self.data
+        if d.get('connector_mode') not in CONNECTOR_MODES:
+            d['connector_mode'] = 'builtin'
+        if d.get('connector_kind') not in CONNECTOR_KINDS:
+            d['connector_kind'] = 'local'
+        if d.get('connector_provider') not in CONNECTOR_PROVIDER_KEYS:
+            d['connector_provider'] = 'custom'
+        for _k in ('connector_url', 'connector_model', 'connector_api_key'):
+            _v = d.get(_k, '')
+            d[_k] = str(_v).strip() if _v is not None else ''
+        d['connector_live'] = bool(d.get('connector_live', True))
+        if d['connector_mode'] == 'custom':
+            _ok, _norm, _err = _validate_connector_url(d['connector_url'])
+            if _ok:
+                d['connector_url'] = _norm
+            else:
+                d['connector_mode'] = 'builtin'
+        # English-only built-in models cannot speak हिन्दी or auto-detect: keep the
+        # saved language coherent with the model (older configs may hold lang=auto/hi).
+        # A custom connector is treated as multilingual, so it keeps its language.
+        if not _connector_active(d) and not _model_is_multilingual(d.get('model')):
+            d['lang'] = 'en'
         self._find_preset_name()
 
     def _find_preset_name(self):
@@ -187,6 +576,7 @@ class Recorder:
         self.buf, self.is_rec, self.stream = [], False, None
         self.wave_audio = []
         self._wave_lock = threading.Lock()
+        self.stream_session = None
 
     def _cb(self, indata, frames, time_info, status):
         if self.is_rec:
@@ -195,6 +585,12 @@ class Recorder:
                 self.wave_audio.append(indata.copy())
                 if len(self.wave_audio) > 60:
                     self.wave_audio.pop(0)
+            sess = self.stream_session
+            if sess is not None:
+                try:
+                    sess.feed(indata)
+                except Exception:
+                    pass
 
     def toggle(self):
         if self.is_rec:
@@ -214,6 +610,359 @@ class Recorder:
                                       callback=self._cb, device=device)
         self.stream.start()
         return True
+
+
+def _stream_profile(model, connector=False):
+    """Chunking profile for live transcription, matched to the model's speed."""
+    if connector:
+        return 'fast'   # short chunks suit network endpoints best
+    if _model_is_shruti(model):
+        return 'fast'
+    speed = MODEL_INFO.get(model, {}).get('speed', 'Balanced')
+    if speed in ('Fastest', 'Fast'):
+        return 'fast'
+    if speed == 'Balanced':
+        return 'mid'
+    return 'slow'
+
+
+class StreamDictation:
+    """Chunked live transcription for long dictation.
+
+    Microphone audio is fed from the recorder callback while the user speaks.
+    A worker thread cuts finished utterances at natural pauses (or, for
+    unbroken speech, at the quietest frame near a length cap) and transcribes
+    each chunk in the background, so when recording stops only the last tail
+    is still left to decode. Chunks queued behind a busy decoder are merged
+    so slower speech models never build up a backlog.
+
+    `fast` models (Shruti, tiny/base) close a chunk at the first pause and
+    flush a short tail; slower Whisper models wait for longer stretches so
+    each decode is worth its fixed 30-second-window cost.
+    """
+    RATE = 16000
+    FRAME = 480                 # 30 ms analysis frame
+    HISTORY_FRAMES = 100        # 3 s loudness window for the noise/peak gate
+    NOISE_WARMUP_FRAMES = 20    # 0.6 s of context before the noise gate kicks in
+    NOISE_MULT = 2.0            # speech clears the local noise floor by ~6 dB
+    PEAK_RATIO = 0.16           # ... and sits above 16% of the loudest frame
+    ABS_ACTIVE = 0.0035         # near-silent mic floors are never speech
+    MIN_SPEECH_FRAMES = 4       # >=120 ms of speech-like frames to transcribe
+    MIN_CHUNK_S = 0.25          # skip sub-word blips
+    PREROLL_FRAMES = 4          # 120 ms lead-in kept before the first speech frame
+    PROFILES = {
+        # profile: (min_emit_s, max_chunk_s, pause_s, search_s, coalesce_s)
+        'fast': (0.25, 10.0, 0.39, 2.5, 12.0),
+        'mid':  (8.0, 14.0, 0.39, 2.5, 20.0),
+        'slow': (16.0, 28.0, 0.45, 3.0, 30.0),
+    }
+
+    def __init__(self, transcribe, on_progress=None, profile='fast'):
+        self._transcribe = transcribe
+        self._on_progress = on_progress
+        min_emit_s, max_chunk_s, pause_s, search_s, coalesce_s = \
+            self.PROFILES.get(profile, self.PROFILES['fast'])
+        to_frames = lambda s: max(1, int(round(s * self.RATE / self.FRAME)))
+        self._min_emit_frames = to_frames(min_emit_s)
+        self._max_chunk_frames = to_frames(max_chunk_s)
+        self._pause_frames = to_frames(pause_s)
+        self._search_frames = to_frames(search_s)
+        self._coalesce_frames = to_frames(coalesce_s)
+        self._cond = threading.Condition()
+        self._inbox = []
+        self._fed = 0
+        self._stopping = False
+        self._aborted = False
+        self._failed = False      # decode failed mid-recording: stop taking audio
+        self._on_done = None
+        self._parts = []
+        self._pending = np.empty(0, dtype=np.float32)
+        self._ready = []          # frame lists waiting for the decoder
+        self._recent = []         # trailing RMS values (noise / peak gate)
+        self._warmup = []         # (frame, rms) held until the gate calibrates
+        self._preroll = []        # recent idle (frame, rms) before speech starts
+        self._seeded = False      # noise gate calibrated after the warm-up
+        self._reset_chunk()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    # ---- public API (feed runs on the audio callback thread) ---------------
+    @property
+    def fed_samples(self):
+        return self._fed
+
+    @property
+    def alive(self):
+        return self._thread.is_alive()
+
+    def feed(self, block):
+        try:
+            arr = np.asarray(block, dtype=np.float32).reshape(-1)
+        except Exception:
+            return
+        if arr.size == 0:
+            return
+        with self._cond:
+            if self._stopping or self._aborted or self._failed:
+                return
+            self._inbox.append(arr.copy())
+            self._fed += arr.size
+            self._cond.notify()
+
+    def finish(self, on_done):
+        """Recording ended: transcribe whatever is left, then call on_done(text, error)."""
+        with self._cond:
+            if self._stopping:
+                return
+            self._on_done = on_done
+            self._stopping = True
+            self._cond.notify_all()
+
+    def abort(self):
+        """Drop this recording without a result (new recording started, no audio)."""
+        with self._cond:
+            self._aborted = True
+            self._stopping = True
+            self._cond.notify_all()
+
+    # ---- worker -------------------------------------------------------------
+    def _run(self):
+        err = None
+        try:
+            while True:
+                with self._cond:
+                    while not self._inbox and not self._stopping and not self._aborted:
+                        self._cond.wait(0.25)
+                    if self._aborted:
+                        return
+                    blocks = self._inbox
+                    self._inbox = []
+                    stopping = self._stopping
+                if blocks:
+                    if self._pending.size:
+                        blocks = [self._pending] + blocks
+                    data = np.concatenate(blocks)
+                    full = (data.size // self.FRAME) * self.FRAME
+                    self._pending = data[full:].copy()
+                    for off in range(0, full, self.FRAME):
+                        if self._aborted:
+                            return
+                        self._ingest(data[off:off + self.FRAME])
+                if stopping:
+                    if self._pending.size and not self._aborted:
+                        pad = np.zeros(self.FRAME - self._pending.size, dtype=np.float32)
+                        frame = np.concatenate([self._pending, pad])[:self.FRAME]
+                        self._pending = np.empty(0, dtype=np.float32)
+                        self._ingest(frame)
+                    if not self._aborted:
+                        self._flush_tail()
+                        self._decode_ready()
+                    break
+                self._decode_ready()
+        except Exception as e:
+            err = e
+        with self._cond:
+            if err is not None and not self._aborted and self._on_done is None:
+                # A chunk failed while the user is still speaking. Drop further
+                # audio (the app falls back to the full recording) and stay
+                # alive so finish() or abort() arriving later still completes.
+                self._failed = True
+                while self._on_done is None and not self._aborted:
+                    self._cond.wait(0.25)
+            aborted = self._aborted
+            cb = self._on_done
+        if aborted or cb is None:
+            return
+        text = '' if err is not None else ' '.join(p for p in self._parts if p)
+        try:
+            cb(text, err)
+        except Exception:
+            pass
+
+    # ---- decoding -----------------------------------------------------------
+    def _decode_ready(self):
+        while self._ready:
+            if self._aborted:
+                return
+            frames = self._ready.pop(0)
+            if self._ready:
+                # The decoder is behind: fold queued chunks into one pass so a
+                # slow model doesn't fall further behind real time.
+                frames = list(frames)
+                while self._ready and len(frames) + len(self._ready[0]) <= self._coalesce_frames:
+                    frames.extend(self._ready.pop(0))
+            self._emit_frames(frames)
+
+    def _emit_frames(self, frames):
+        if not frames or self._aborted:
+            return
+        audio = frames[0] if len(frames) == 1 else np.concatenate(frames)
+        if audio.size < int(self.MIN_CHUNK_S * self.RATE):
+            return
+        text = self._transcribe(audio)
+        if self._aborted:
+            return
+        text = str(text or '').strip()
+        if text:
+            self._parts.append(text)
+            if self._on_progress is not None:
+                try:
+                    self._on_progress(' '.join(self._parts), len(self._parts))
+                except Exception:
+                    pass
+
+    # ---- segmentation -------------------------------------------------------
+    def _reset_chunk(self):
+        self._frames = []
+        self._rms = []
+        self._active = []
+        self._silent_run = 0
+        self._speech_frames = 0
+        self._last_speech = 0
+        self._holding = False     # closed at a pause, waiting for more speech
+
+    def _threshold(self, force_gate=False):
+        peak = max(self._recent) if self._recent else 0.0
+        gate = 0.0
+        if self._recent and (force_gate or len(self._recent) >= self.NOISE_WARMUP_FRAMES):
+            if len(self._recent) >= 4:
+                gate = float(np.percentile(self._recent, 20)) * self.NOISE_MULT
+        return max(self.ABS_ACTIVE, gate, peak * self.PEAK_RATIO)
+
+    def _seed_warmup(self, force_gate=False):
+        """Classify the frames held during warm-up once the noise gate is ready."""
+        self._seeded = True
+        pending, self._warmup = self._warmup, []
+        if not pending:
+            return
+        th = self._threshold(force_gate)
+        for frame, rms in pending:
+            self._append(frame, rms, rms >= th)
+
+    def _ingest(self, frame):
+        frame = np.array(frame, dtype=np.float32, copy=True)
+        rms = float(np.sqrt(np.mean(np.square(frame, dtype=np.float64))))
+        self._recent.append(rms)
+        if len(self._recent) > self.HISTORY_FRAMES:
+            self._recent.pop(0)
+        if not self._seeded:
+            self._warmup.append((frame, rms))
+            if len(self._recent) >= self.NOISE_WARMUP_FRAMES:
+                self._seed_warmup()
+            return
+        self._append(frame, rms, rms >= self._threshold())
+
+    def _append(self, frame, rms, active):
+        if not self._frames:
+            if not active:
+                self._preroll.append((frame, rms))
+                if len(self._preroll) > self.PREROLL_FRAMES:
+                    self._preroll.pop(0)
+                return
+            # Start the chunk with a little quiet lead-in so the first
+            # consonant isn't clipped at the onset.
+            for p_frame, p_rms in self._preroll:
+                self._frames.append(p_frame)
+                self._rms.append(p_rms)
+                self._active.append(False)
+            self._preroll = []
+        elif self._holding:
+            if not active:
+                return
+            self._holding = False
+        self._frames.append(frame)
+        self._rms.append(rms)
+        self._active.append(active)
+        if active:
+            self._speech_frames += 1
+            self._last_speech = len(self._frames)
+            self._silent_run = 0
+        else:
+            self._silent_run += 1
+        n = len(self._frames)
+        if self._silent_run >= self._pause_frames:
+            if self._speech_frames < self.MIN_SPEECH_FRAMES:
+                self._reset_chunk()           # noise blip or pure silence
+            elif n >= self._min_emit_frames:
+                self._ready.append(self._take_chunk())
+            else:
+                # Keep the closed utterance; idle frames are dropped until
+                # speech resumes so short phrases batch up without silence.
+                keep = min(n, self._last_speech + self._pause_frames)
+                self._trim(keep)
+                self._holding = True
+            return
+        if n >= self._max_chunk_frames:
+            self._cut_long()
+
+    def _trim(self, keep):
+        if keep < len(self._frames):
+            del self._frames[keep:]
+            del self._rms[keep:]
+            del self._active[keep:]
+
+    def _take_chunk(self):
+        # Keep the speech plus the pause that closed it; drop extra quiet tail.
+        keep = min(len(self._frames), max(self._last_speech, 1) + self._pause_frames)
+        frames = self._frames[:keep]
+        self._reset_chunk()
+        return frames
+
+    def _restore(self, frames, rms, active):
+        speech = sum(1 for a in active if a)
+        if not frames or speech == 0:
+            if frames:
+                for f, r in zip(frames[-self.PREROLL_FRAMES:], rms[-self.PREROLL_FRAMES:]):
+                    self._preroll.append((f, r))
+                if len(self._preroll) > self.PREROLL_FRAMES:
+                    del self._preroll[:-self.PREROLL_FRAMES]
+            self._reset_chunk()
+            return
+        self._frames = list(frames)
+        self._rms = list(rms)
+        self._active = list(active)
+        self._speech_frames = speech
+        self._last_speech = max(i + 1 for i, a in enumerate(self._active) if a)
+        run = 0
+        for a in reversed(self._active):
+            if a:
+                break
+            run += 1
+        self._silent_run = run
+        self._holding = False
+
+    def _cut_long(self):
+        if self._speech_frames < self.MIN_SPEECH_FRAMES:
+            self._reset_chunk()
+            return
+        n = len(self._frames)
+        search = min(n, self._search_frames)
+        lo = n - search
+        k = lo + int(np.argmin(self._rms[lo:n]))
+        cut = k + 1
+        if cut >= n:
+            self._ready.append(self._take_chunk())
+            return
+        head = self._frames[:cut]
+        rest_frames = self._frames[cut:]
+        rest_rms = self._rms[cut:]
+        rest_active = self._active[cut:]
+        self._reset_chunk()
+        self._ready.append(head)
+        self._restore(rest_frames, rest_rms, rest_active)
+
+    def _flush_tail(self):
+        if not self._seeded:
+            if self._warmup:
+                self._seed_warmup(force_gate=True)
+            else:
+                return
+        if not self._frames:
+            return
+        if self._speech_frames >= self.MIN_SPEECH_FRAMES:
+            self._ready.append(self._take_chunk())
+        else:
+            self._reset_chunk()
 
 
 # ---- Speech model files, cache checks and download progress ----------------
@@ -556,6 +1305,30 @@ def _load_shruti(model, path):
     return Shruti.load(spec['lang'], spec['variant'], model=str(path))
 
 
+def _cpu_threads():
+    """Physical core count for CTranslate2 (SMT threads slow int8 Whisper down)."""
+    try:
+        k32 = ctypes.windll.kernel32
+        size = ctypes.wintypes.DWORD(0)
+        k32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(size))
+        if size.value:
+            buf = ctypes.create_string_buffer(size.value)
+            if k32.GetLogicalProcessorInformationEx(0, buf, ctypes.byref(size)):
+                raw, off, cores = buf.raw, 0, 0
+                while off + 8 <= size.value:
+                    rel, rec_size = struct.unpack_from('<II', raw, off)
+                    if rec_size < 8:
+                        break
+                    if rel == 0:        # RelationProcessorCore
+                        cores += 1
+                    off += rec_size
+                if cores:
+                    return min(8, cores)
+    except Exception:
+        pass
+    return max(1, min(8, os.cpu_count() or 2))
+
+
 class Transcriber:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -574,7 +1347,8 @@ class Transcriber:
         cb('loading')
         if _model_is_shruti(model):
             return _load_shruti(model, path)
-        return WhisperModel(path or model, device='cpu', compute_type='int8')
+        return WhisperModel(path or model, device='cpu', compute_type='int8',
+                            cpu_threads=_cpu_threads())
 
     def use_model(self, model, model_obj):
         self.model = model_obj
@@ -587,7 +1361,16 @@ class Transcriber:
         self.use_model(model, wm)
         return wm
 
+    @property
+    def using_connector(self):
+        return _connector_ready(self.cfg)
+
+    def _connector_transcribe(self, audio):
+        return connector_transcribe(audio, **_connector_params(self.cfg))
+
     def transcribe(self, audio):
+        if _connector_active(self.cfg):
+            return self._connector_transcribe(audio)
         if not self.loaded:
             return ''
         if _model_is_shruti(self.model_name or self.cfg['model']):
@@ -596,6 +1379,26 @@ class Transcriber:
             res = self.model.transcribe(audio, language=self._lang(), loops='cut') or {}
             return str(res.get('text') or '').strip()
         segs, _ = self.model.transcribe(audio, beam_size=1, language=self._lang())
+        return ''.join(s.text for s in segs).strip()
+
+    def transcribe_chunk(self, audio):
+        """Transcribe one live-streaming chunk.
+
+        Same accuracy settings as `transcribe`, with greedy temperature only.
+        Whisper's default fallback retries a hard chunk at up to six
+        temperatures with multiple samples, which can stall a live stream for
+        minutes; a single decode keeps latency bounded. Normal chunks already
+        pass on the first try, so their output is unchanged.
+        """
+        if _connector_active(self.cfg):
+            return self._connector_transcribe(audio)
+        if not self.loaded:
+            return ''
+        if _model_is_shruti(self.model_name or self.cfg['model']):
+            res = self.model.transcribe(audio, language=self._lang(), loops='cut') or {}
+            return str(res.get('text') or '').strip()
+        segs, _ = self.model.transcribe(audio, beam_size=1, language=self._lang(),
+                                        temperature=0.0)
         return ''.join(s.text for s in segs).strip()
 
     def _lang(self):
@@ -626,6 +1429,9 @@ class Polisher:
         self.ollama_ok = False
         self.llm = None
         self.model_path = None
+        # Live state of the model this engine is fetching, so the settings UI can
+        # show it while a dictation is running (like the speech-model download).
+        self.progress = None
         threading.Thread(target=self._ollama_init, daemon=True).start()
 
     def _ollama_init(self):
@@ -634,17 +1440,76 @@ class Polisher:
             self.ollama_ok = r.returncode == 0
         except: self.ollama_ok = False
 
-    def ensure_ollama_model(self, name):
+    def _set_progress(self, mode, phase, model, detail=''):
+        self.progress = {'mode': mode, 'phase': phase, 'model': model, 'detail': detail}
+
+    def validate_polish_model(self, mode=None, model=None):
+        """Is the polish model already available? Returns (chip, note, dot, busy)."""
+        mode = mode if mode is not None else self.cfg.get('polish_mode', 'auto')
+        model = model if model is not None else self.cfg.get('polish_model', '')
+        return _polish_model_state(mode, model, self)
+
+    def ensure_ollama_model(self, name, progress_cb=None):
         if not self.ollama_ok:
+            if progress_cb is not None:
+                try:
+                    progress_cb('error', 0, 0)
+                except Exception:
+                    pass
             return False
         try:
             r = subprocess.run(['ollama', 'list'], capture_output=True, text=True, timeout=10)
             if name in r.stdout:
+                if progress_cb is not None:
+                    try:
+                        progress_cb('ready', 100, 100)
+                    except Exception:
+                        pass
                 return True
+            self._set_progress('ollama', 'pulling', name,
+                               f'{POLISH_MODEL_LABELS.get(name, name)} · pulled by Ollama')
             self.status(f'Downloading {name} via Ollama...')
-            subprocess.run(['ollama', 'pull', name], timeout=300)
+            if progress_cb is not None:
+                try:
+                    progress_cb('downloading', 0, 0)
+                except Exception:
+                    pass
+            proc = subprocess.Popen(['ollama', 'pull', '--format', 'json', name],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except Exception:
+                    continue
+                status = data.get('status')
+                if status == 'pulling':
+                    total = int(data.get('total') or 0)
+                    completed = int(data.get('completed') or 0)
+                    if progress_cb is not None and total > 0:
+                        try:
+                            progress_cb('downloading', completed, total)
+                        except Exception:
+                            pass
+                elif status == 'success':
+                    if progress_cb is not None:
+                        try:
+                            progress_cb('ready', 100, 100)
+                        except Exception:
+                            pass
+            proc.wait()
+            self.progress = None
             return True
-        except: return False
+        except:
+            self.progress = None
+            if progress_cb is not None:
+                try:
+                    progress_cb('error', 0, 0)
+                except Exception:
+                    pass
+            return False
 
     def _ollama_polish(self, text, model):
         import ollama
@@ -660,22 +1525,55 @@ Polished:"""
         resp = ollama.generate(model=model, prompt=prompt, options={'num_predict': 512, 'temperature': 0.3})
         return resp['response'].strip().strip('"\'')
 
-    def _ensure_bundled(self, model_name):
+    def _ensure_bundled(self, model_name, progress_cb=None):
         if model_name not in GGUF_MODELS:
             return False
         fname, url = GGUF_MODELS[model_name]
         self.model_path = MODELS_DIR / fname
         if self.model_path.exists():
+            if progress_cb is not None:
+                try:
+                    progress_cb('ready', 100, 100)
+                except Exception:
+                    pass
             return True
-        self.status(f'Downloading {POLISH_MODEL_LABELS.get(model_name, model_name)} (~1.5-2.5GB)...')
+        label = POLISH_MODEL_LABELS.get(model_name, model_name)
+        self._set_progress('bundled', 'downloading', model_name,
+                           f'{label} · {fname}')
+        self.status(f'Downloading {label} (~1.5-2.5GB)...')
+        if progress_cb is not None:
+            try:
+                progress_cb('downloading', 0, 0)
+            except Exception:
+                pass
         try:
-            from huggingface_hub import hf_hub_download
+            from huggingface_hub import snapshot_download
             repo = '/'.join(url.split('/')[3:5])
-            path = hf_hub_download(repo_id=repo, filename=fname, local_dir=MODELS_DIR)
-            self.model_path = Path(path)
+            path = snapshot_download(
+                repo_id=repo,
+                allow_patterns=[fname],
+                local_dir=MODELS_DIR,
+                tqdm_class=_make_download_tqdm(
+                    lambda done, total: progress_cb('downloading', done, total)
+                    if progress_cb is not None else None
+                ),
+            )
+            self.model_path = MODELS_DIR / fname
+            if progress_cb is not None:
+                try:
+                    progress_cb('ready', 100, 100)
+                except Exception:
+                    pass
+            self.progress = None
             return True
         except Exception as e:
+            self.progress = None
             self.status(f'Download failed: {e}')
+            if progress_cb is not None:
+                try:
+                    progress_cb('error', 0, 0)
+                except Exception:
+                    pass
             return False
 
     def _bundled_polish(self, text):
@@ -780,6 +1678,109 @@ POLISH_NOTES = {
     'off':     'No LLM is used — only fast rule-based cleanup runs.',
 }
 
+
+def polish_size_hint(model):
+    """Human size of a polish model, taken from its listing info."""
+    sub = str(POLISH_MODEL_INFO.get(model, {}).get('sub', '') or '')
+    return sub.split(' · ')[0].strip()
+
+
+def ollama_tags(timeout=12.0):
+    """Model tags pulled into the local Ollama install, or None when Ollama is absent."""
+    try:
+        r = subprocess.run(['ollama', 'list'], capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    tags = []
+    for line in (r.stdout or '').splitlines()[1:]:
+        parts = line.split()
+        if parts and parts[0]:
+            tags.append(parts[0])
+    return tags
+
+
+def _ollama_has(tags, model):
+    """True when a tag matches the requested model (bare names match any tag family)."""
+    if not tags or not model:
+        return False
+    want = str(model).strip().lower()
+    for tag in tags:
+        t = str(tag).strip().lower()
+        if t == want or (':' not in want and t.split(':')[0] == want):
+            return True
+    return False
+
+
+def gguf_state(model):
+    """(exists, path, size) for a bundled GGUF polish model."""
+    if model not in GGUF_MODELS:
+        return False, None, ''
+    fname = GGUF_MODELS[model][0]
+    path = MODELS_DIR / fname
+    try:
+        if path.is_file():
+            return True, path, _fmt_bytes(path.stat().st_size)
+    except Exception:
+        pass
+    return False, path, ''
+
+
+def _polish_model_state(mode, model, polisher=None):
+    """Validate the model an engine would use for polishing.
+
+    Mirrors the transcription model validation: is it already on this PC, is the
+    local server reachable, is it downloading right now.
+    Returns (chip_text, note, dot, busy) with dot in ok / warn / bad / checking.
+    """
+    label = POLISH_MODEL_LABELS.get(model, model)
+    size = polish_size_hint(model)
+    if mode == 'off':
+        return ('No model used', 'Only rule-based cleanup runs', 'idle', False)
+
+    prog = getattr(polisher, 'progress', None) if polisher is not None else None
+    if isinstance(prog, dict) and prog.get('model') == model and prog.get('mode') == mode:
+        phase = prog.get('phase')
+        if phase in ('pulling', 'downloading'):
+            verb = 'Pulling' if phase == 'pulling' else 'Downloading'
+            note = prog.get('detail') or f'{label} · one-time download'
+            return (f'{verb} model…', note, 'checking', True)
+        if phase == 'loading':
+            return ('Loading model…', prog.get('detail') or f'{label} · starting up', 'checking', True)
+
+    tags = ollama_tags() if mode in ('auto', 'ollama') else None
+    pulled = _ollama_has(tags, model)
+    has_file, path, file_size = gguf_state(model)
+
+    if mode == 'ollama':
+        if tags is None:
+            return ('Ollama unavailable', 'Install Ollama, or pick Auto or Bundled instead', 'bad', False)
+        if pulled:
+            return ('Pulled · ready', f'{label} · already on this PC', 'ok', False)
+        return ('Not pulled', f'{label} downloads on first use ({size})' if size
+                else f'{label} downloads on first use', 'warn', False)
+
+    if mode == 'bundled':
+        if has_file:
+            return ('Downloaded', f'{path.name} · {file_size} · runs offline', 'ok', False)
+        return ('Not downloaded', f'Downloads on first use ({size})' if size
+                else 'Downloads on first use', 'warn', False)
+
+    # auto: Ollama first, then the bundled GGUF
+    if tags is not None and pulled:
+        return ('Ready via Ollama', f'{label} · already on this PC', 'ok', False)
+    if has_file:
+        base = 'Downloaded' if tags is None else 'Ollama offline · GGUF ready'
+        note = f'{path.name} · {file_size} · runs offline'
+        return (base, note, 'ok' if tags is None else 'warn', False)
+    if tags is None:
+        return ('Not downloaded', f'{label} downloads on first use ({size})' if size
+                else f'{label} downloads on first use', 'warn', False)
+    return ('Not downloaded', f'{label} is pulled or downloaded on first use ({size})' if size
+            else f'{label} is pulled or downloaded on first use', 'warn', False)
+
+
 # ---------------------------------------------------------------------------
 # Palettes: "Bright glass" (light, default) and "Ember glass" (dark)
 # ---------------------------------------------------------------------------
@@ -840,7 +1841,7 @@ PALETTES = {
         'dim_bg': '#F7FAFC', 'dim_border': '#E6EDF4',
         'hero_bg': '#F2FBFD', 'hero_border': '#DCE9F1',
         'danger_card_bg': '#FFF7F8', 'danger_card_border': '#F8D0D5',
-        'btn_primary_bg': '#10B981', 'btn_primary_hover': '#0CA673', 'btn_primary_text': '#FFFFFF',
+        'btn_primary_bg': '#047857', 'btn_primary_hover': '#036249', 'btn_primary_text': '#FFFFFF',
         'btn_ghost_bg': '#FFFFFF', 'btn_ghost_border': '#D6E0EA', 'btn_ghost_hover': '#F0F5FA', 'btn_ghost_text': '#334155',
         'btn_danger_bg': '#FFECEE', 'btn_danger_border': '#F5BCC4', 'btn_danger_hover': '#FFDFE3', 'btn_danger_text': '#DC2626',
         'toggle_off': '#D6E0EA', 'toggle_on': '#10B981', 'toggle_knob': '#FFFFFF',
@@ -1201,6 +2202,166 @@ def _work_area():
     return None
 
 
+WS_EX_NOACTIVATE = 0x08000000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+
+
+def _foreground_hwnd():
+    try:
+        return ctypes.windll.user32.GetForegroundWindow() or 0
+    except Exception:
+        return 0
+
+
+def _window_alive(hwnd):
+    try:
+        return bool(hwnd) and bool(ctypes.windll.user32.IsWindow(hwnd))
+    except Exception:
+        return False
+
+
+def _root_hwnd(widget):
+    """Native top-level HWND of a Tk widget, or 0."""
+    try:
+        if widget is not None and widget.winfo_exists():
+            return ctypes.windll.user32.GetParent(widget.winfo_id()) or 0
+    except Exception:
+        pass
+    return 0
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [('wVk', ctypes.wintypes.WORD), ('wScan', ctypes.wintypes.WORD),
+                ('dwFlags', ctypes.wintypes.DWORD), ('time', ctypes.wintypes.DWORD),
+                ('dwExtraInfo', ctypes.POINTER(ctypes.c_ulong))]
+
+
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [('ki', _KEYBDINPUT)]
+    _fields_ = [('type', ctypes.wintypes.DWORD), ('union', _U)]
+
+
+def _key_event(vk, up=False):
+    inp = _INPUT()
+    inp.type = 1                      # INPUT_KEYBOARD
+    inp.union.ki.wVk = vk
+    inp.union.ki.dwFlags = 0x0002 if up else 0
+    return inp
+
+
+def _press_ctrl_v():
+    """Send Ctrl+V as injected input (returns how many events were queued)."""
+    user32 = ctypes.windll.user32
+    size = ctypes.sizeof(_INPUT)
+    pair1 = (_INPUT * 2)(_key_event(0x11), _key_event(0x56))
+    n = user32.SendInput(2, ctypes.byref(pair1), size)
+    time.sleep(0.05)
+    pair2 = (_INPUT * 2)(_key_event(0x56, up=True), _key_event(0x11, up=True))
+    n += user32.SendInput(2, ctypes.byref(pair2), size)
+    if n < 4:                          # blocked: fall back to the older API
+        user32.keybd_event(0x11, 0, 0, 0)
+        user32.keybd_event(0x56, 0, 0, 0)
+        time.sleep(0.05)
+        user32.keybd_event(0x56, 0, 2, 0)
+        user32.keybd_event(0x11, 0, 2, 0)
+    return n
+
+
+def _token_elevated(pid):
+    """Is process `pid` running elevated (as administrator)? None when unknown."""
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+    hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not hproc:
+        return None
+    token = ctypes.wintypes.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(token)):
+            return None
+
+        class TOKEN_ELEVATION(ctypes.Structure):
+            _fields_ = [('TokenIsElevated', ctypes.wintypes.DWORD)]
+
+        info = TOKEN_ELEVATION()
+        size = ctypes.wintypes.DWORD(ctypes.sizeof(info))
+        if not advapi32.GetTokenInformation(token, 20, ctypes.byref(info), size,
+                                            ctypes.byref(size)):      # TokenElevation
+            return None
+        return bool(info.TokenIsElevated)
+    finally:
+        if token:
+            kernel32.CloseHandle(token)
+        kernel32.CloseHandle(hproc)
+
+
+def _keystrokes_reach(hwnd):
+    """Can this process deliver keystrokes to `hwnd`? UIPI silently swallows
+    injected keys aimed at a window that runs with higher integrity (an app
+    opened as administrator) while this one does not."""
+    try:
+        pid = ctypes.wintypes.DWORD()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return True
+        mine = _token_elevated(ctypes.windll.kernel32.GetCurrentProcessId())
+        theirs = _token_elevated(pid.value)
+        if mine is None or theirs is None:
+            return True
+        return theirs <= mine
+    except Exception:
+        return True
+
+
+def _restore_foreground(hwnd):
+    """Give the keyboard back to `hwnd`, working around the Windows foreground
+    lock, and confirm it actually took."""
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    my_tid = other_tid = 0
+    try:
+        my_tid = kernel32.GetCurrentThreadId()
+        other_tid = user32.GetWindowThreadProcessId(_foreground_hwnd(), None)
+    except Exception:
+        pass
+    attached = False
+    try:
+        if other_tid and my_tid and other_tid != my_tid:
+            attached = bool(user32.AttachThreadInput(my_tid, other_tid, True))
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.08)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+    finally:
+        if attached:
+            try:
+                user32.AttachThreadInput(my_tid, other_tid, False)
+            except Exception:
+                pass
+
+
+def _make_hud_window(hwnd):
+    """Make a borderless pill behave like a HUD: it still takes mouse clicks but
+    it never becomes the foreground window.
+
+    Without this, clicking the overlay pill makes Tk give it the keyboard, so the
+    Ctrl+V that delivers the transcript goes to the pill instead of the app that
+    owns the caret — the text lands in the wrong place or nowhere.
+    """
+    try:
+        user32 = ctypes.windll.user32
+        getter = getattr(user32, 'GetWindowLongPtrW', user32.GetWindowLongW)
+        setter = getattr(user32, 'SetWindowLongPtrW', user32.SetWindowLongW)
+        ex = (getter(hwnd, -20) or 0) & 0xFFFFFFFF
+        setter(hwnd, -20, ex | WS_EX_NOACTIVATE)
+        # nomove | nosize | nozorder | framechanged: re-apply the new style
+        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
+        return True
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Small canvas widgets used by the settings window
 # ---------------------------------------------------------------------------
@@ -1522,7 +2683,10 @@ class ZeroKeysApp:
         self.polisher = None
         self._gen = 0
         self._gen_lock = threading.Lock()
+        self._trans_lock = threading.Lock()
+        self._stream = None
         self._ready = False
+        self._caret_hwnd = 0
         self._hk_reload = threading.Event()
         self._hk_thread = None
         self.model_loader = None
@@ -1538,13 +2702,49 @@ class ZeroKeysApp:
                 self.words.add(w)
         DICT_FILE.write_text(json.dumps(sorted(self.words)))
 
+    def _overlay_hwnd(self):
+        try:
+            return _root_hwnd(self.overlay.window)
+        except Exception:
+            return 0
+
+    def _remember_caret_hwnd(self):
+        """Note which window owns the keyboard right now, so the transcript can
+        be pasted back there later. The pill itself never counts."""
+        fg = _foreground_hwnd()
+        if fg and fg != self._overlay_hwnd():
+            self._caret_hwnd = fg
+
     def inject(self, text):
+        """Put `text` on the clipboard and paste it at the user's caret.
+
+        Returns False only when pasting is known to be impossible (the target
+        runs elevated, or its window is gone), in which case the caller tells
+        the user to press Ctrl+V themselves.
+        """
         pyperclip.copy(text)
-        ctypes.windll.user32.keybd_event(0x11, 0, 0, 0)
-        ctypes.windll.user32.keybd_event(0x56, 0, 0, 0)
-        time.sleep(0.05)
-        ctypes.windll.user32.keybd_event(0x56, 0, 2, 0)
-        ctypes.windll.user32.keybd_event(0x11, 0, 2, 0)
+        time.sleep(0.04)   # let the clipboard publish the text before pasting
+        # Ctrl+V goes to whatever window owns the keyboard. If the pill somehow
+        # has it (or nothing does), hand the keyboard back to the window that had
+        # the caret when dictation started.
+        fg = _foreground_hwnd()
+        caret = getattr(self, '_caret_hwnd', 0)
+        target = fg
+        if (not fg or fg == self._overlay_hwnd()) and caret != self._overlay_hwnd():
+            if not _window_alive(caret):
+                return False
+            # SetForegroundWindow is blocked by the Windows foreground lock while
+            # another process owns the keyboard; _restore_foreground works around
+            # it and reports whether the keyboard actually moved.
+            if not _restore_foreground(caret):
+                return False
+            target = caret
+        if target and not _keystrokes_reach(target):
+            # The app at the caret is running elevated; injected keys would be
+            # swallowed. Leave the text on the clipboard and say so.
+            return False
+        _press_ctrl_v()
+        return True
 
     def on_hotkey(self):
         if not self._ready or not self.overlay:
@@ -1552,6 +2752,8 @@ class ZeroKeysApp:
         loader = self.model_loader
         if loader is not None and getattr(loader, 'alive', False):
             return
+        # Remember who owns the caret before anything in this app can take it.
+        self._remember_caret_hwnd()
         with self._gen_lock:
             self._gen += 1
             gen = self._gen
@@ -1561,37 +2763,152 @@ class ZeroKeysApp:
                 self.settings_win.pause_meter()
             except Exception:
                 pass
+        was_rec = bool(self.rec.is_rec)
+        starting = None
+        if not was_rec:
+            old = self._stream
+            if old is not None and old.alive:
+                try:
+                    old.abort()
+                except Exception:
+                    pass
+            self._stream = None
+            try:
+                self.rec.stream_session = None
+            except Exception:
+                pass
+            # Attach the live transcriber before the stream starts so the very
+            # first audio block is captured for streaming. A custom connector
+            # can turn live chunking off (send the whole clip in one request).
+            conn = _connector_ready(self.cfg)
+            if not conn or _connector_live(self.cfg):
+                starting = StreamDictation(
+                    self._stream_transcribe,
+                    on_progress=lambda text, n, g=gen: self._on_stream_progress(g, text, n),
+                    profile=_stream_profile(self.cfg['model'], connector=conn))
+                self._stream = starting
+                try:
+                    self.rec.stream_session = starting
+                except Exception:
+                    pass
         try:
             r = self.rec.toggle()
         except Exception as e:
+            if starting is not None:
+                try:
+                    starting.abort()
+                except Exception:
+                    pass
+                if self._stream is starting:
+                    self._stream = None
+            elif was_rec and self._stream is not None and self._stream.alive:
+                try:
+                    self._stream.abort()
+                except Exception:
+                    pass
+            try:
+                self.rec.stream_session = None
+            except Exception:
+                pass
             self.overlay.set_status(f'Mic error: {e}')
             return
         if r is True:
             self.overlay.set_status('recording')
             return
+        # Recording just stopped (or a stubbed/legacy recorder returned audio).
+        sess = self._stream if was_rec else None
+        try:
+            self.rec.stream_session = None
+        except Exception:
+            pass
+        if starting is not None:
+            try:
+                starting.abort()
+            except Exception:
+                pass
+            if self._stream is starting:
+                self._stream = None
         self.overlay.set_status('transcribing')
+        if (sess is not None and sess.alive and sess.fed_samples > 0
+                and r is not None and int(np.asarray(r).size) == sess.fed_samples):
+            sess.finish(lambda text, err, g=gen: self._on_stream_done(g, text, err))
+            return
+        if sess is not None and sess.alive:
+            try:
+                sess.abort()
+            except Exception:
+                pass
         if r is None:
             self.overlay.set_status('No audio')
             return
         threading.Thread(target=self._do_transcribe, args=(r, gen), daemon=True).start()
 
-    def _do_transcribe(self, audio, gen):
+    def _stream_transcribe(self, audio):
+        with self._trans_lock:
+            return self.trans.transcribe_chunk(audio)
+
+    def _on_stream_progress(self, gen, text, n):
+        """Worker thread: some live phrases are already transcribed."""
         try:
-            text = self.trans.transcribe(audio)
-            if not text:
-                with self._gen_lock:
-                    if gen == self._gen:
-                        self.root.after(0, lambda: self.overlay.set_status('No speech detected'))
+            self.root.after(0, lambda g=gen, t=text: self._stream_progress_ui(g, t))
+        except Exception:
+            pass
+
+    def _stream_progress_ui(self, gen, text):
+        with self._gen_lock:
+            if gen != self._gen:
                 return
-            self.root.after(0, lambda g=gen: self._update_polish_status(g))
+        if self.overlay is not None and getattr(self.overlay, '_kind', None) == 'recording':
+            try:
+                self.overlay.set_live_words(len(text.split()))
+            except Exception:
+                pass
+
+    def _on_stream_done(self, gen, text, err):
+        """Worker thread: the live session finished (or failed)."""
+        if err is not None:
+            with self._gen_lock:
+                current = gen == self._gen
+            if current:
+                self.root.after(0, lambda: self.overlay.set_status('Error'))
+                self.root.after(0, lambda e=err: print(f'Transcribe error: {e}'))
+            return
+        self._after_transcript(gen, text)
+
+    def _after_transcript(self, gen, text):
+        """Worker thread: clean/polish `text`, then hand it to the UI thread."""
+        with self._gen_lock:
+            if gen != self._gen:
+                return
+        text = str(text or '').strip()
+        if not text:
+            with self._gen_lock:
+                if gen == self._gen:
+                    self.root.after(0, lambda: self.overlay.set_status('No speech detected'))
+            return
+        self.root.after(0, lambda g=gen: self._update_polish_status(g))
+        try:
             cleaned = self.polisher.polish(text)
             self._save_dict(text)
-            self.root.after(0, lambda g=gen, t=cleaned: self._finish_transcribe(g, t))
         except Exception as e:
             with self._gen_lock:
                 if gen == self._gen:
                     self.root.after(0, lambda: self.overlay.set_status('Error'))
-                    self.root.after(0, lambda: print(f'Transcribe error: {e}'))
+                    self.root.after(0, lambda e=e: print(f'Transcribe error: {e}'))
+            return
+        self.root.after(0, lambda g=gen, t=cleaned: self._finish_transcribe(g, t))
+
+    def _do_transcribe(self, audio, gen):
+        try:
+            with self._trans_lock:
+                text = self.trans.transcribe(audio)
+        except Exception as e:
+            with self._gen_lock:
+                if gen == self._gen:
+                    self.root.after(0, lambda: self.overlay.set_status('Error'))
+                    self.root.after(0, lambda e=e: print(f'Transcribe error: {e}'))
+            return
+        self._after_transcript(gen, text)
 
     def _update_polish_status(self, gen):
         with self._gen_lock:
@@ -1602,12 +2919,16 @@ class ZeroKeysApp:
         with self._gen_lock:
             if gen != self._gen:
                 return
+        pasted = True
         if self.cfg['auto_paste']:
-            self.inject(text)
+            # inject() returns False only when it knows the keystrokes cannot
+            # reach the app at the caret (e.g. it runs elevated).
+            pasted = self.inject(text) is not False
         else:
             pyperclip.copy(text)
+            pasted = False
         if hasattr(self.overlay, 'show_result'):
-            self.overlay.show_result(text, copied=not bool(self.cfg['auto_paste']))
+            self.overlay.show_result(text, copied=not pasted)
         else:
             self.overlay.set_status('Done')
 
@@ -1785,6 +3106,15 @@ class ZeroKeysApp:
     def _start_startup_load(self):
         if self.model_loader is not None and self.model_loader.alive:
             return
+        if _connector_ready(self.cfg):
+            # A custom connector needs no local model: skip the loader entirely.
+            try:
+                self.overlay.set_status('Ready')
+                self.overlay.show()
+            except Exception:
+                pass
+            self._ready = True
+            return
         model = self.cfg['model']
         if model not in MODEL_INFO:
             model = 'base.en'
@@ -1891,6 +3221,12 @@ class ZeroKeysOverlay:
         self.W = self._px(self.W_LOGICAL)
         self.H = self._px(self.H_LOGICAL)
         self.R = self._px(self.RADIUS)
+        self._full_W = self.W
+        self._full_H = self.H
+        self._full_R = self.R
+        self._collapsed = False
+        self._drag_moved = False
+        self._press_on_mic = False
         self.window = tk.Toplevel(app.root)
         self.window.overrideredirect(True)
         self.window.attributes('-topmost', bool(app.cfg['ontop']))
@@ -1906,6 +3242,8 @@ class ZeroKeysOverlay:
         self._process_t0 = None
         self._transient_seq = 0
         self._levels = None
+        self._live_words = 0
+        self._rec_label_id = None
         self._spin_angle = 0
         self._f_title = _ui_font(14 * self.S, bold=True)
         self._f_sub = _ui_font(11.5 * self.S)
@@ -1945,6 +3283,7 @@ class ZeroKeysOverlay:
             hwnd = self._hwnd()
             if not hwnd:
                 return
+            _make_hud_window(hwnd)
             rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, self.W + 1, self.H + 1, 2 * self.R, 2 * self.R)
             if rgn:
                 ctypes.windll.user32.SetWindowRgn(hwnd, rgn, True)
@@ -1980,7 +3319,9 @@ class ZeroKeysOverlay:
                                                outline=self.pal['spin'], width=max(2, self._px(2.6)),
                                                state='hidden', tags='spin')
         self._mic_id = self.canvas.create_image(self._px(11), self._px(11), anchor='nw', tags='mic')
-        self.canvas.tag_bind('mic', '<Button-1>', self._mic_handler)
+        if cfg.get('overlay_collapsed'):
+            # Compact mode on startup: restore without saving a new pill position.
+            self._apply_collapsed(True, save=False)
 
     def _bind_drag(self):
         self.window.bind('<Button-1>', self._drag_start)
@@ -1990,10 +3331,19 @@ class ZeroKeysOverlay:
     def _drag_start(self, e):
         self._drag_data['x'] = e.x_root
         self._drag_data['y'] = e.y_root
+        self._drag_moved = False
+        # Did the press land on the mic disc? The mic sits at 11..57 logical
+        # px in both pill and circle modes. This is the single source of
+        # truth for click routing — no canvas tag bindings, so the press and
+        # release can never be routed twice or out of order.
+        self._press_on_mic = (self._px(10) <= e.x <= self._px(58)
+                              and self._px(10) <= e.y <= self._px(58))
 
     def _drag_move(self, e):
         dx = e.x_root - self._drag_data['x']
         dy = e.y_root - self._drag_data['y']
+        if abs(dx) >= 3 or abs(dy) >= 3:
+            self._drag_moved = True
         x = self.window.winfo_x() + dx
         y = self.window.winfo_y() + dy
         self.window.geometry(f'+{x}+{y}')
@@ -2001,12 +3351,69 @@ class ZeroKeysOverlay:
         self._drag_data['y'] = e.y_root
 
     def _drag_end(self, e):
+        try:
+            if not self._drag_moved:
+                if self._press_on_mic:
+                    # Mic disc: controls dictation only — never collapses
+                    # or expands the overlay.
+                    self._mic_handler(e)
+                elif self._collapsed:
+                    # Body ring in circle mode expands the pill.
+                    self.expand()
+                else:
+                    # Pill body collapses to the mic circle.
+                    self.collapse()
+                return
+            cfg = self.app.cfg.data
+            cfg['overlay_x'] = self.window.winfo_x()
+            cfg['overlay_y'] = self.window.winfo_y()
+            self.app.cfg.save()
+        finally:
+            self._press_on_mic = False
+
+    # ----- compact mic-circle mode ------------------------------------------
+    def _apply_collapsed(self, collapsed, save=True):
+        self._collapsed = bool(collapsed)
+        if self._collapsed:
+            self.W = self.H = self._px(68)
+            self.R = self._px(34)
+        else:
+            self.W, self.H, self.R = self._full_W, self._full_H, self._full_R
         cfg = self.app.cfg.data
-        cfg['overlay_x'] = self.window.winfo_x()
-        cfg['overlay_y'] = self.window.winfo_y()
-        self.app.cfg.save()
+        if save:
+            x, y = self.window.winfo_x(), self.window.winfo_y()
+            cfg['overlay_x'] = x
+            cfg['overlay_y'] = y
+            cfg['overlay_collapsed'] = self._collapsed
+            self.app.cfg.save()
+        else:
+            x, y = cfg.get('overlay_x'), cfg.get('overlay_y')
+            wa = _work_area()
+            if wa:
+                l, t, r, b = wa
+            else:
+                l, t, r, b = 0, 0, self.window.winfo_screenwidth(), self.window.winfo_screenheight()
+            if x is None or y is None:
+                x = l + (r - l - self.W) // 2
+                y = b - self.H - self._px(18)
+            else:
+                x = max(l - self.W // 3, min(int(x), r - 2 * self.W // 3))
+                y = max(t, min(int(y), b - self._px(12)))
+        self.window.geometry(f'{self.W}x{self.H}+{int(x)}+{int(y)}')
+        self.canvas.configure(width=self.W, height=self.H)
+        self._set_shape()
+        self._render()
+
+    def collapse(self):
+        """Shrink to a mic circle (same artwork as the pill's mic button)."""
+        self._apply_collapsed(True)
+
+    def expand(self):
+        """Restore the full pill."""
+        self._apply_collapsed(False)
 
     def _mic_handler(self, e):
+        # Mic disc press: dictation only — never collapses/expands.
         self.app.on_hotkey()
         return 'break'
 
@@ -2051,12 +3458,40 @@ class ZeroKeysOverlay:
         self._imgs[key] = photo
         return photo
 
-    def _mic_image(self, cat):
-        key = ('mic', self.theme, cat)
+    def _bubble_image(self, kind):
+        """Compact-mode backdrop: a small glass circle that surrounds the mic.
+
+        The mic button keeps its pill size at the centre; this ring is the
+        body around it — clicking it expands back to the full pill.
+        """
+        key = ('bubble', self.theme, kind)
         if key in self._imgs:
             return self._imgs[key]
         pal = self.pal
-        d = self._px(46)
+        d = self._px(68)
+        border = {
+            'idle': pal['pill_border'],
+            'recording': _mix(pal['pill_border'], pal['pulse_color'], 0.55 if self.theme == 'light' else 0.42),
+            'busy': pal['pill_border_proc'],
+            'done': pal['pill_border_done'],
+            'copied': pal['pill_border_done'],
+            'empty': pal['pill_border_warn'],
+            'error': pal['pill_border_warn'],
+        }.get(kind, pal['pill_border'])
+        grad = _gradient(d, d, pal['pill_top'], pal['pill_bot'])
+        img = _composite_rounded(d, d, d // 2, grad, border=border,
+                                 border_w=max(1.3, 1.35 * self.S))
+        photo = ImageTk.PhotoImage(img)
+        self._imgs[key] = photo
+        return photo
+
+    def _mic_image(self, cat, d=None):
+        key = ('mic', self.theme, cat, d)
+        if key in self._imgs:
+            return self._imgs[key]
+        pal = self.pal
+        if d is None:
+            d = self._px(46)
         ss = 4
         S = d * ss
         c1, c2 = pal['mic_' + cat]
@@ -2076,7 +3511,7 @@ class ZeroKeysOverlay:
                fill=(255, 255, 255, 64), width=max(2, int(S * 0.022)))
         img.alpha_composite(hl)
         icon_name = {'idle': 'mic', 'rec': 'stop', 'proc': 'mic', 'done': 'check', 'warn': 'alert'}[cat]
-        isz = int(round(self._px(21) * ss))
+        isz = int(round(d * 21.0 / 46.0 * ss))
         icon = _pil_icon(icon_name, icon_c, isz, stroke=2.4 if icon_name == 'check' else 1.9)
         off = (S - isz) // 2
         img.alpha_composite(icon, (off, off))
@@ -2171,15 +3606,19 @@ class ZeroKeysOverlay:
             self._kind = 'recording'
             self._rec_started = now
             self._levels = None
+            self._live_words = 0
             self._title = ''
             self._sub = ''
         elif s == 'transcribing':
             self._kind = 'busy'
             self._process_t0 = now
-            model = self.app.cfg['model']
-            lang = LANG_LABELS.get(self.app.cfg['lang'], self.app.cfg['lang'])
+            cfg = self.app.cfg
+            lang = LANG_LABELS.get(cfg['lang'], cfg['lang'])
             self._title = 'Transcribing'
-            self._sub = f'{model} · {lang}'
+            if _connector_active(cfg):
+                self._sub = self._clip(f'{_connector_display(cfg)} · {lang}', 30)
+            else:
+                self._sub = f'{cfg["model"]} · {lang}'
             self._dots_on = True
         elif s == 'polishing':
             self._kind = 'busy'
@@ -2229,6 +3668,27 @@ class ZeroKeysOverlay:
             self._sub = 'Working on it'
         self._render()
 
+    def _rec_text(self):
+        n = self._live_words
+        if n <= 0:
+            return 'RECORDING'
+        return f'RECORDING · {n} WORD' + ('' if n == 1 else 'S')
+
+    def set_live_words(self, n):
+        """Show how many words are already transcribed while still recording."""
+        try:
+            n = max(0, int(n))
+        except Exception:
+            return
+        if n == self._live_words:
+            return
+        self._live_words = n
+        if self._kind == 'recording' and self._rec_label_id is not None:
+            try:
+                self.canvas.itemconfig(self._rec_label_id, text=self._rec_text())
+            except Exception:
+                pass
+
     # ----- rendering --------------------------------------------------------
     def _render(self):
         c = self.canvas
@@ -2236,9 +3696,43 @@ class ZeroKeysOverlay:
         kind = self._kind
         cat = {'idle': 'idle', 'recording': 'rec', 'busy': 'proc', 'done': 'done',
                'copied': 'done', 'empty': 'warn', 'error': 'warn'}.get(kind, 'idle')
+        if self._collapsed:
+            c.configure(bg=pal['pill_bg_solid'])
+            if kind == 'recording':
+                # While recording the whole circle is the stop button — as in
+                # the original compact design. No waveform, no pulse ring.
+                c.itemconfig(self._bg_id, image=self._mic_image('rec', self._px(68)))
+                c.itemconfig(self._mic_id, state='hidden')
+            else:
+                # Mic disc at its pill size + glass body ring around it
+                # (click the ring to expand, the disc to dictate).
+                c.itemconfig(self._bg_id, image=self._bubble_image(kind))
+                c.itemconfig(self._mic_id, image=self._mic_image(cat))
+                c.itemconfig(self._mic_id, state='normal')
+            c.delete('dyn')
+            c.delete('wave')
+            self._dyn = {}
+            c.itemconfig(self._pulse_id, state='hidden')
+            c.itemconfig(self._spin_id, state='hidden')
+            self._rec_label_id = None
+            if kind == 'busy':
+                self._draw_spinner()
+            return
+            c.delete('dyn')
+            c.delete('wave')
+            self._dyn = {}
+            c.itemconfig(self._pulse_id, state='hidden')
+            c.itemconfig(self._spin_id, state='hidden')
+            self._rec_label_id = None
+            if kind == 'busy':
+                self._draw_spinner()
+            elif kind == 'recording':
+                self._draw_wave([0.0] * 24)
+            return
         c.configure(bg=pal['pill_bg_solid'])
         c.itemconfig(self._bg_id, image=self._pill_image(kind))
         c.itemconfig(self._mic_id, image=self._mic_image(cat))
+        c.itemconfig(self._mic_id, state='normal')
         c.delete('dyn')
         c.delete('wave')
         self._dyn = {}
@@ -2251,7 +3745,7 @@ class ZeroKeysOverlay:
             self._draw_keycaps()
         elif kind == 'recording':
             self._draw_wave([0.0] * 24)
-            self._txt(368, 25, 'RECORDING', self._f_rec, pal['rec_label'], anchor='e')
+            self._rec_label_id = self._txt(368, 25, self._rec_text(), self._f_rec, pal['rec_label'], anchor='e')
             self._dyn['timer'] = self._txt(368, 45, '00:00', self._f_timer, pal['timer_text'], anchor='e')
             self._draw_pulse(time.monotonic())
         elif kind == 'busy':
@@ -2275,7 +3769,7 @@ class ZeroKeysOverlay:
                                start=angle if angle is not None else self._spin_angle)
 
     def _draw_pulse(self, now):
-        if self._kind != 'recording' or self._rec_started is None:
+        if self._kind != 'recording' or self._rec_started is None or self._collapsed:
             self.canvas.itemconfig(self._pulse_id, state='hidden')
             return
         p = ((now - self._rec_started) % 1.7) / 1.7
@@ -2288,12 +3782,29 @@ class ZeroKeysOverlay:
     def _draw_wave(self, levels):
         c = self.canvas
         c.delete('wave')
-        if self._kind != 'recording':
+        if self._kind != 'recording' or self._collapsed:
             return
         pal = self.pal
         n = 24
         bw = max(2, self._px(3))
         gap = self._px(2.5)
+        if self._collapsed:
+            # Compact mode: wrap the live waveform around the stop disc,
+            # inside the body ring — mirrors the full pill's waveform.
+            bw2 = max(2, self._px(2.2))
+            cx = cy = self._px(34)
+            r_mid = self._px(28)
+            for i in range(n):
+                lv = max(0.0, min(1.0, levels[i] if i < len(levels) else 0.0))
+                half = max(self._px(1.2), self._px(3.5) * (0.3 + 0.7 * lv))
+                ang = 2 * math.pi * i / n - math.pi / 2
+                x1 = cx + (r_mid - half) * math.cos(ang)
+                y1 = cy + (r_mid - half) * math.sin(ang)
+                x2 = cx + (r_mid + half) * math.cos(ang)
+                y2 = cy + (r_mid + half) * math.sin(ang)
+                col = pal['wave_b'] if i % 2 == 0 else pal['wave_a']
+                c.create_line(x1, y1, x2, y2, width=bw2, fill=col, capstyle='round', tags='wave')
+            return
         x0 = self._px(69)
         cy = self._px(35)
         max_half = self._px(28) / 2.0
@@ -2388,18 +3899,27 @@ def _err_line(e):
 
 
 class ModelLoader:
-    """Topmost progress card for checking / downloading / loading a speech model."""
+    """Topmost progress card for checking / downloading / loading a model.
+
+    Used for both speech models (Transcription tab) and AI polish models
+    (Polish tab).  Pass `kind='polish'` + a `load_fn` for polish downloads;
+    otherwise it loads a speech model via `app.trans.load_model`.
+    """
     W_LOGICAL, H_LOGICAL, RADIUS = 480, 228, 24
 
     def __init__(self, app, model, *, modal=False, context='startup', on_ready=None,
-                 on_cancel=None, cancel_label='Cancel'):
+                 on_cancel=None, cancel_label='Cancel', kind='speech', load_fn=None,
+                 label=None):
         self.app = app
         self.model = model
+        self.label = label or model
         self.modal = modal
         self.context = context
         self.on_ready = on_ready
         self.on_cancel = on_cancel
         self.cancel_label = cancel_label
+        self.kind = kind                       # 'speech' | 'polish'
+        self.load_fn = load_fn                 # optional custom download fn(progress_cb) -> bool
         self.theme = app.theme if app.theme in PALETTES else 'light'
         self.pal = PALETTES[self.theme]
         self.S = _dpi_scale(app.root)
@@ -2441,6 +3961,9 @@ class ModelLoader:
         return int(round(v * self.S))
 
     def _meta_line(self):
+        if self.kind == 'polish':
+            size = polish_size_hint(self.model)
+            return f"{self.label} · {size} · runs offline" if size else f"{self.label} · runs offline"
         return f"{self.model} · {self.info.get('lang', '—')} · {self.info.get('size', '—')}"
 
     def _hwnd(self):
@@ -2454,6 +3977,7 @@ class ModelLoader:
             hwnd = self._hwnd()
             if not hwnd:
                 return
+            _make_hud_window(hwnd)
             rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, self.W + 1, self.H + 1, 2 * self.R, 2 * self.R)
             if rgn:
                 ctypes.windll.user32.SetWindowRgn(hwnd, rgn, True)
@@ -2507,7 +4031,8 @@ class ModelLoader:
         c.create_image(px(28), px(20), anchor='nw', image=self._mark_photo)
         c.create_text(px(57), px(31), text='ZeroKeys', anchor='w', font=_ui_font(12.5 * S, bold=True),
                       fill=pal['pill_title'])
-        c.create_text(px(452), px(31), text='SPEECH MODEL', anchor='e', font=_ui_font(9.5 * S, bold=True),
+        c.create_text(px(452), px(31), text=('AI POLISH' if self.kind == 'polish' else 'SPEECH MODEL'),
+                      anchor='e', font=_ui_font(9.5 * S, bold=True),
                       fill=pal['accent_deep'] if self.theme == 'light' else pal['accent'])
         # icon badge
         self._badge_bg = c.create_oval(px(28), px(62), px(80), px(114), outline='', fill=pal['accent_tint'])
@@ -2621,8 +4146,12 @@ class ModelLoader:
         sw = getattr(self.app, 'settings_win', None)
         if sw is not None:
             try:
-                if sw.win.winfo_exists() and sw.active_tab == 'transcription':
-                    sw._refresh_transcription_dyn()
+                if sw.win.winfo_exists():
+                    if self.kind == 'polish':
+                        if sw.active_tab == 'polish':
+                            sw._refresh_polish_model_status(force=True)
+                    elif sw.active_tab == 'transcription':
+                        sw._refresh_transcription_dyn()
             except Exception:
                 pass
 
@@ -2657,8 +4186,15 @@ class ModelLoader:
                 progress(phase, done, total)
 
             try:
-                wm = self.app.trans.load_model(self.model, wprog)
-                res = {'ok': True, 'wm': wm, 'error': None, 'phase': last['phase']}
+                if self.load_fn is not None:
+                    ok = bool(self.load_fn(wprog))
+                    res = {'ok': ok, 'wm': None, 'error': None, 'phase': last['phase']}
+                    if not ok:
+                        res = {'ok': False, 'wm': None,
+                               'error': RuntimeError('Download failed'), 'phase': last['phase']}
+                else:
+                    wm = self.app.trans.load_model(self.model, wprog)
+                    res = {'ok': True, 'wm': wm, 'error': None, 'phase': last['phase']}
             except Exception as e:
                 res = {'ok': False, 'wm': None, 'error': e, 'phase': last['phase']}
             with self._lock:
@@ -2680,8 +4216,12 @@ class ModelLoader:
         if sw is None:
             return
         try:
-            if (sw.win.winfo_exists() and sw.win.winfo_viewable()
-                    and sw.active_tab == 'transcription' and sw.model_var.get() == self.model):
+            if not (sw.win.winfo_exists() and sw.win.winfo_viewable()):
+                return
+            if self.kind == 'polish':
+                if sw.active_tab == 'polish':
+                    sw._refresh_polish_model_status(force=True)
+            elif sw.active_tab == 'transcription' and sw.model_var.get() == self.model:
                 sw._refresh_transcription_dyn()
         except Exception:
             pass
@@ -2771,7 +4311,7 @@ class ModelLoader:
         self.close()
         if cb is not None:
             try:
-                cb(wm)
+                cb(wm if self.kind == 'speech' else True)
             except Exception:
                 pass
 
@@ -2821,9 +4361,11 @@ class ModelLoader:
         c.itemconfig(self._note_id, state='normal')
         c.itemconfig(self._pct_id, state='normal')
         c.itemconfig(self._speed_id, text='')
+        polish = self.kind == 'polish'
+        verb = 'AI polish model' if polish else 'speech model'
         if phase == 'checking':
             self._set_badge('mic')
-            c.itemconfig(self._title_id, text='Preparing speech model')
+            c.itemconfig(self._title_id, text=f'Preparing {verb}')
             c.itemconfig(self._sub_id, text=self._meta_line())
             c.itemconfig(self._pct_id, state='hidden')
             c.itemconfig(self._stats_id, text='Checking downloaded files…')
@@ -2831,7 +4373,7 @@ class ModelLoader:
             self._indet = True
         elif phase == 'downloading':
             self._set_badge('download')
-            c.itemconfig(self._title_id, text='Downloading speech model')
+            c.itemconfig(self._title_id, text=f'Downloading {verb}')
             c.itemconfig(self._sub_id, text=self._meta_line())
             c.itemconfig(self._pct_id, state='hidden')
             c.itemconfig(self._stats_id, text='Starting download…')
@@ -2839,7 +4381,7 @@ class ModelLoader:
             self._indet = True
         elif phase == 'loading':
             self._set_badge('mic')
-            c.itemconfig(self._title_id, text='Loading speech model')
+            c.itemconfig(self._title_id, text=f'Loading {verb}')
             c.itemconfig(self._sub_id, text=self._meta_line())
             c.itemconfig(self._pct_id, state='hidden')
             c.itemconfig(self._stats_id, text='Reading model into memory — this can take a few seconds')
@@ -2847,10 +4389,10 @@ class ModelLoader:
             self._indet = True
         elif phase == 'ready':
             self._set_badge('check')
-            c.itemconfig(self._title_id, text='Speech model ready')
+            c.itemconfig(self._title_id, text=f'{verb.title()} ready')
             c.itemconfig(self._sub_id, text=self._meta_line())
             c.itemconfig(self._pct_id, text='100%', state='normal')
-            c.itemconfig(self._stats_id, text=f'{self.model} is ready — you can dictate now')
+            c.itemconfig(self._stats_id, text=f'{self.label} is ready — you can use it now')
             c.itemconfig(self._note_id, text='Stored on this PC · runs fully offline')
             self._indet = False
             self._show_fill(1.0)
@@ -3076,9 +4618,36 @@ class SettingsWindow:
         self._lang_single = None
         self._lang_single_note = None
         self._lang_box = None
+        self._lang_holder = None
         self._warn_box = None
         self._multi_lang = 'en'
         self._lang_prev_model = None
+        self._lang_prev_ctx = None
+        # custom connector widgets / state
+        self._builtin_field = None
+        self._conn_field = None
+        self._lang_field = None
+        self._src_btns = {}
+        self._conn_kind_btns = {}
+        self._conn_status = None
+        self._conn_note = None
+        self._conn_url_entry = None
+        self._conn_url_hint = None
+        self._conn_model_entry = None
+        self._conn_key_entry = None
+        self._conn_test_btn = None
+        self._conn_test_lbl = None
+        self._conn_live_btn = None
+        self._conn_live_lbl = None
+        self._conn_test_running = False
+        self._conn_test_token = 0
+        self._conn_test_sig = None
+        self._privacy_box = None
+        self._privacy_title_lbl = None
+        self._privacy_body_lbl = None
+        self._icon_cache = {}
+        self._ring_cache = {}
+        self._imgs_keep = []
         self._polish_body = None
         self._keycap_canvas = None
         self._meter_canvas = None
@@ -3090,6 +4659,15 @@ class SettingsWindow:
         self._toast_job = None
         self._saved_job = None
         self._polish_job = None
+        self._pl_check_token = 0
+        self._pl_check_sig = None
+        self._pl_check_state = None
+        self._conn_live_token = 0
+        self._conn_live_running = False
+        self._conn_live_sig = None
+        self._conn_live_res = None
+        self._conn_probe_job = None
+        self._pl_check_job = None
         self._meter_stream = None
         self._meter_after = None
         self._meter_amp = 0.0
@@ -3105,6 +4683,7 @@ class SettingsWindow:
         self._build()
         self.win.bind('<Control-s>', lambda e: (self.save(), 'break')[1])
         self.win.bind('<Control-S>', lambda e: (self.save(), 'break')[1])
+        self.win.bind('<Escape>', lambda e: (self.cancel(), 'break')[1])
         self.win.protocol('WM_DELETE_WINDOW', self.cancel)
         self.app._settings_active = True
 
@@ -3123,6 +4702,17 @@ class SettingsWindow:
         self.ontop_var = tk.BooleanVar(master=m, value=bool(cfg['ontop']))
         self.agg_var = tk.BooleanVar(master=m, value=bool(cfg['aggressive_clean']))
         self.auto_var = tk.BooleanVar(master=m, value=bool(autostart_get()))
+        mode = _cfg_get(cfg, 'connector_mode', 'builtin')
+        self.connector_mode_var = tk.StringVar(master=m, value=mode if mode in CONNECTOR_MODES else 'builtin')
+        kind = _cfg_get(cfg, 'connector_kind', 'local')
+        self.connector_kind_var = tk.StringVar(master=m, value=kind if kind in CONNECTOR_KINDS else 'local')
+        provider = _cfg_get(cfg, 'connector_provider', 'custom')
+        self.connector_provider_var = tk.StringVar(
+            master=m, value=provider if provider in CONNECTOR_PROVIDER_KEYS else 'custom')
+        self.connector_url_var = tk.StringVar(master=m, value=str(_cfg_get(cfg, 'connector_url', '') or ''))
+        self.connector_model_var = tk.StringVar(master=m, value=str(_cfg_get(cfg, 'connector_model', '') or ''))
+        self.connector_api_key_var = tk.StringVar(master=m, value=str(_cfg_get(cfg, 'connector_api_key', '') or ''))
+        self.connector_live_var = tk.BooleanVar(master=m, value=bool(_cfg_get(cfg, 'connector_live', True)))
         self._load_devices()
 
     def _load_devices(self):
@@ -3163,12 +4753,22 @@ class SettingsWindow:
         self._devices = devices
         self.mic_var.set(sel)
 
+    def _lang_context(self):
+        """What determines the language choices: built-in model + source mode."""
+        return (self.model_var.get(), self.connector_mode_var.get() == 'custom')
+
+    def _effective_multi(self):
+        """Custom connectors handle any language, like multilingual models."""
+        if self.connector_mode_var.get() == 'custom':
+            return True
+        return _model_is_multilingual(self.model_var.get())
+
     def _reset_lang_memory(self):
-        """Sync the language var and the remembered multilingual choice with the model."""
+        """Sync the language var and the remembered multilingual choice with the model/source."""
         model = self.model_var.get()
         lang = self.lang_var.get()
         was_loading = self._loading
-        if _model_is_multilingual(model):
+        if self._effective_multi():
             if lang not in ('en', 'hi', 'auto'):
                 lang = 'en'
                 self._loading = True
@@ -3186,30 +4786,35 @@ class SettingsWindow:
                     self._loading = was_loading
             self._multi_lang = 'en'
         self._lang_prev_model = model
+        self._lang_prev_ctx = self._lang_context()
 
     def _sync_lang_for_model(self):
         """English-only models speak English only: lock the language to English.
 
-        Multilingual models keep all three choices; switching to an English-only
-        model remembers the multilingual choice so switching back restores it.
+        Multilingual models and custom connectors keep all three choices;
+        switching to an English-only model remembers the multilingual choice so
+        switching back restores it.
         """
-        model = self.model_var.get()
-        prev_model = getattr(self, '_lang_prev_model', None)
-        multi = _model_is_multilingual(model)
-        prev_multi = _model_is_multilingual(prev_model) if prev_model is not None else None
+        ctx = self._lang_context()
+        prev_ctx = getattr(self, '_lang_prev_ctx', None)
+        multi = self._effective_multi()
+        prev_multi = None
+        if prev_ctx is not None:
+            prev_model, prev_custom = prev_ctx
+            prev_multi = True if prev_custom else _model_is_multilingual(prev_model)
         lang = self.lang_var.get()
         new_lang = lang
         if multi:
             if lang not in ('en', 'hi', 'auto'):
                 new_lang = getattr(self, '_multi_lang', 'en')
-            elif prev_model is not None and not prev_multi and lang == 'en':
+            elif prev_ctx is not None and not prev_multi and lang == 'en':
                 saved = getattr(self, '_multi_lang', 'en')
                 new_lang = saved if saved in ('en', 'hi', 'auto') else 'en'
             if new_lang not in ('en', 'hi', 'auto'):
                 new_lang = 'en'
             self._multi_lang = new_lang
         else:
-            if prev_model is not None and prev_multi and lang in ('en', 'hi', 'auto'):
+            if prev_ctx is not None and prev_multi and lang in ('en', 'hi', 'auto'):
                 self._multi_lang = lang
             new_lang = 'en'
         if new_lang != lang:
@@ -3218,7 +4823,8 @@ class SettingsWindow:
                 self.lang_var.set(new_lang)
             finally:
                 self._loading = False
-        self._lang_prev_model = model
+        self._lang_prev_model = ctx[0]
+        self._lang_prev_ctx = ctx
 
     def _toggle_packed(self, widget, show, **pack_kw):
         if widget is None:
@@ -3236,14 +4842,18 @@ class SettingsWindow:
 
     def _bind_traces(self):
         for name in ('model', 'lang', 'hotkey', 'mic', 'polish', 'pmode', 'pmodel',
-                     'autopaste', 'ontop', 'agg', 'auto'):
+                     'autopaste', 'ontop', 'agg', 'auto',
+                     'connector_mode', 'connector_kind', 'connector_provider', 'connector_url',
+                     'connector_model', 'connector_api_key', 'connector_live'):
             getattr(self, name + '_var').trace_add('write', self._on_var_change)
 
     def _snapshot(self):
         keys = ('model', 'lang', 'hotkey', 'mic', 'polish', 'pmode', 'pmodel',
-                'autopaste', 'ontop', 'agg', 'auto')
+                'autopaste', 'ontop', 'agg', 'auto',
+                'connector_mode', 'connector_kind', 'connector_provider', 'connector_url',
+                'connector_model', 'connector_api_key', 'connector_live')
         d = {k: getattr(self, k + '_var').get() for k in keys}
-        for k in ('polish', 'autopaste', 'ontop', 'agg', 'auto'):
+        for k in ('polish', 'autopaste', 'ontop', 'agg', 'auto', 'connector_live'):
             d[k] = bool(d[k])
         return d
 
@@ -3298,6 +4908,12 @@ class SettingsWindow:
             self.ontop_var.set(bool(cfg['ontop']))
             self.agg_var.set(bool(cfg['aggressive_clean']))
             self.auto_var.set(bool(autostart_get()))
+            self.connector_mode_var.set(_cfg_get(cfg, 'connector_mode', 'builtin'))
+            self.connector_kind_var.set(_cfg_get(cfg, 'connector_kind', 'local'))
+            self.connector_url_var.set(str(_cfg_get(cfg, 'connector_url', '') or ''))
+            self.connector_model_var.set(str(_cfg_get(cfg, 'connector_model', '') or ''))
+            self.connector_api_key_var.set(str(_cfg_get(cfg, 'connector_api_key', '') or ''))
+            self.connector_live_var.set(bool(_cfg_get(cfg, 'connector_live', True)))
             self._load_devices()
             self._reset_lang_memory()
         finally:
@@ -3311,10 +4927,20 @@ class SettingsWindow:
         self._build()
 
     def cancel(self):
-        """Close button / Cancel: discard edits, withdraw."""
+        """Close button / Cancel: discard unsaved edits (with confirmation) and withdraw."""
         self._stop_meter()
         self._cancel_jobs()
         self._hide_toast()
+        if self._dirty:
+            try:
+                import tkinter.messagebox as _mb
+                want = _mb.askyesno('ZeroKeys — Unsaved changes',
+                                    'You have unsaved changes. Close and discard them?',
+                                    icon='warning', parent=self.win)
+            except Exception:
+                want = True
+            if not want:
+                return  # stay open, keep edits
         self._loading = True
         try:
             self.reopen_vars_silent()
@@ -3348,6 +4974,13 @@ class SettingsWindow:
         self.ontop_var.set(bool(cfg['ontop']))
         self.agg_var.set(bool(cfg['aggressive_clean']))
         self.auto_var.set(bool(autostart_get()))
+        self.connector_mode_var.set(_cfg_get(cfg, 'connector_mode', 'builtin'))
+        self.connector_kind_var.set(_cfg_get(cfg, 'connector_kind', 'local'))
+        self.connector_provider_var.set(_cfg_get(cfg, 'connector_provider', 'custom'))
+        self.connector_url_var.set(str(_cfg_get(cfg, 'connector_url', '') or ''))
+        self.connector_model_var.set(str(_cfg_get(cfg, 'connector_model', '') or ''))
+        self.connector_api_key_var.set(str(_cfg_get(cfg, 'connector_api_key', '') or ''))
+        self.connector_live_var.set(bool(_cfg_get(cfg, 'connector_live', True)))
         self._load_devices()
         self._reset_lang_memory()
         self._baseline = self._snapshot()
@@ -3377,7 +5010,7 @@ class SettingsWindow:
 
     # ------------------------------------------------------------ primitives
     def _cancel_jobs(self):
-        for attr in ('_polish_job', '_saved_job'):
+        for attr in ('_polish_job', '_saved_job', '_pl_check_job', '_conn_probe_job'):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -3393,13 +5026,52 @@ class SettingsWindow:
         return f.measure(text) / float(self.S)
 
     def _icon(self, name, color, size=18, stroke=1.8):
-        src = _pil_icon(name, color, int(round(size * 2)), stroke)
-        img = ctk.CTkImage(light_image=src, dark_image=src, size=(int(size), int(size)))
-        self._imgs_keep.append(img)
+        cache = getattr(self, '_icon_cache', None)
+        if cache is None:
+            cache = self._icon_cache = {}
+        key = (name, color, size, stroke)
+        img = cache.get(key)
+        if img is None:
+            src = _pil_icon(name, color, int(round(size * 2)), stroke)
+            img = ctk.CTkImage(light_image=src, dark_image=src, size=(int(size), int(size)))
+            cache[key] = img
+        if img not in self._imgs_keep:
+            self._imgs_keep.append(img)
         return img
+
+    def _seg_button(self, parent, text, width, command):
+        pal = self.pal
+        return ctk.CTkButton(parent, text=text, width=width, height=32, corner_radius=8, border_width=0,
+                             fg_color='transparent', hover_color=pal['seg_hover'], text_color=pal['seg_text'],
+                             font=_ctk_font(12.5), command=command)
+
+    def _style_seg(self, btn, on):
+        pal = self.pal
+        try:
+            btn.configure(fg_color=pal['seg_active_bg'] if on else 'transparent',
+                          text_color=pal['seg_active_text'] if on else pal['seg_text'],
+                          border_width=1 if on else 0,
+                          border_color=pal['seg_active_border'] if on else pal['seg_active_bg'])
+        except Exception:
+            pass
+
+    def _entry(self, parent, variable, placeholder='', show=None, width=540):
+        pal = self.pal
+        kw = dict(textvariable=variable, width=width, height=38, corner_radius=10, border_width=1,
+                  fg_color=pal['input_bg'], border_color=pal['input_border'], text_color=pal['text'],
+                  placeholder_text_color=pal['text_faint'], font=_ctk_font(12.5),
+                  placeholder_text=placeholder)
+        if show:
+            kw['show'] = show
+        return ctk.CTkEntry(parent, **kw)
 
     def _lbl(self, parent, text, px=12.5, color='text', bold=False, wrap=0, justify='left', anchor='w',
              mono=False, **kw):
+        # scale hardcoded logical wraplengths so they track DPI scaling
+        try:
+            wrap = int(round(wrap * self.S)) if wrap > 0 else 0
+        except Exception:
+            pass
         return ctk.CTkLabel(parent, text=text, font=_ctk_font(px, bold=bold, mono=mono),
                             text_color=self.pal.get(color, color), anchor=anchor, justify=justify,
                             wraplength=wrap, height=0, **kw)
@@ -3478,6 +5150,7 @@ class SettingsWindow:
         self._lang_single = None
         self._lang_single_note = None
         self._lang_box = None
+        self._lang_holder = None
         self._warn_box = None
         self._polish_body = None
         self._keycap_canvas = None
@@ -3487,11 +5160,36 @@ class SettingsWindow:
         self._cancel_btn = None
         self._theme_toggle = None
         self._toast_win = None
+        self._builtin_field = None
+        self._conn_field = None
+        self._lang_field = None
+        self._src_btns = {}
+        self._conn_kind_btns = {}
+        self._conn_status = None
+        self._conn_note = None
+        self._conn_url_entry = None
+        self._conn_url_hint = None
+        self._conn_model_entry = None
+        self._conn_key_entry = None
+        self._conn_test_btn = None
+        self._conn_test_lbl = None
+        self._conn_test_running = False
+        self._conn_test_sig = None
+        self._conn_test_token = getattr(self, '_conn_test_token', 0) + 1
+        # The panel was rebuilt: drop the cached live-probe so the new dot re-checks.
+        self._conn_live_token = getattr(self, '_conn_live_token', 0) + 1
+        self._conn_live_running = False
+        self._conn_live_sig = None
+        self._conn_live_res = None
+        self._privacy_box = None
+        self._privacy_title_lbl = None
+        self._privacy_body_lbl = None
         self.win.grid_columnconfigure(0, weight=0, minsize=int(round(228 * self.S)))
         self.win.grid_columnconfigure(1, weight=1)
         self.win.grid_rowconfigure(0, weight=1)
         self._build_sidebar()
         self._build_main()
+        self._refresh_privacy()
         self._update_note()
         if self.active_tab == 'input':
             self._start_meter()
@@ -3534,8 +5232,12 @@ class SettingsWindow:
             row=0, column=0, sticky='nw', padx=(12, 8), pady=(13, 0))
         tf = ctk.CTkFrame(pr, fg_color='transparent')
         tf.grid(row=0, column=1, sticky='ew', padx=(0, 10), pady=(11, 11))
-        self._lbl(tf, '100% local', 12, 'text', True).pack(fill='x')
-        self._lbl(tf, 'Your voice and text never leave this PC.', 11, 'text_muted', wrap=136).pack(fill='x', pady=(2, 0))
+        p_title, p_short, _pl, _pb, _pk = _privacy_summary(
+            self.connector_mode_var.get(), self.connector_kind_var.get(), self.connector_url_var.get())
+        self._privacy_title_lbl = self._lbl(tf, p_title, 12, 'text', True)
+        self._privacy_title_lbl.pack(fill='x')
+        self._privacy_body_lbl = self._lbl(tf, p_short, 11, 'text_muted', wrap=136)
+        self._privacy_body_lbl.pack(fill='x', pady=(2, 0))
 
     def _build_main(self):
         pal = self.pal
@@ -3668,8 +5370,8 @@ class SettingsWindow:
             ico = 'shield' if 'private' in lead.lower() else 'info'
         box = ctk.CTkFrame(parent, fg_color=bg, border_color=bd, border_width=1, corner_radius=12)
         box.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(box, text='', image=self._icon(ico, ico_c, 17), width=19, height=19).grid(
-            row=0, column=0, sticky='nw', padx=(14, 10), pady=(12, 10))
+        ico_lbl = ctk.CTkLabel(box, text='', image=self._icon(ico, ico_c, 17), width=19, height=19)
+        ico_lbl.grid(row=0, column=0, sticky='nw', padx=(14, 10), pady=(12, 10))
         tf = ctk.CTkFrame(box, fg_color='transparent')
         tf.grid(row=0, column=1, sticky='ew', padx=(0, 14), pady=(10, 11))
         lead_lbl = self._lbl(tf, lead, 12, lead_c, True)
@@ -3678,7 +5380,27 @@ class SettingsWindow:
         body_lbl.pack(fill='x', pady=(2, 0))
         box._lead_lbl = lead_lbl
         box._body_lbl = body_lbl
+        box._icon_lbl = ico_lbl
         return box
+
+    def _restyle_callout(self, box, lead, body, kind='info'):
+        pal = self.pal
+        if box is None or not box.winfo_exists():
+            return
+        try:
+            if kind == 'warn':
+                bg, bd, txt = pal['warn_bg'], pal['warn_border'], pal['warn_text']
+                lead_c, ico_c, ico = pal['warn_strong'], pal['warn_icon'], 'alert'
+            else:
+                bg, bd, txt = pal['callout_bg'], pal['callout_border'], pal['callout_text']
+                lead_c, ico_c = pal['text'], pal['callout_icon']
+                ico = 'shield' if 'private' in lead.lower() or 'endpoint' in lead.lower() else 'info'
+            box.configure(fg_color=bg, border_color=bd)
+            box._icon_lbl.configure(image=self._icon(ico, ico_c, 17))
+            box._lead_lbl.configure(text=lead, text_color=lead_c)
+            box._body_lbl.configure(text=body, text_color=txt)
+        except Exception:
+            pass
 
     def _callout(self, parent, lead, body, kind='info', pady=(6, 0)):
         box = self._callout_make(parent, lead, body, kind)
@@ -3711,10 +5433,26 @@ class SettingsWindow:
     def _panel_transcription(self, parent):
         pal = self.pal
         self._panel_header(parent, 'Transcription', 'Speech to text',
-                           'Pick the speech model and the language you speak. Everything runs offline on your CPU.')
+                           'Pick a speech engine and the language you speak. Built-in models run fully '
+                           'offline on your CPU; a custom connector sends audio to the endpoint you configure.')
         card = self._card(parent)
+        # ---- source: built-in model vs custom connector ------------------------
+        f0 = self._field(card, 'Transcription source',
+                         'Use the built-in offline model, or connect any OpenAI-compatible transcription endpoint.')
+        self._src_seg = ctk.CTkFrame(f0, fg_color=pal['seg_bg'], border_color=pal['seg_border'],
+                                     border_width=1, corner_radius=11)
+        self._src_seg.pack(anchor='w', padx=18, pady=(11, 14))
+        self._src_btns = {}
+        for i, (val, label, w) in enumerate((('builtin', 'Built-in model', 124),
+                                             ('custom', 'Custom connector', 138))):
+            b = self._seg_button(self._src_seg, label, w, lambda v=val: self.connector_mode_var.set(v))
+            b.grid(row=0, column=i, padx=(3 if i == 0 else 0, 3 if i == 1 else 0), pady=3)
+            self._src_btns[val] = b
+        # ---- built-in model (offline) ------------------------------------------
         f1 = self._field(card, 'Speech model',
-                         'Bigger models are more accurate but slower. Each model downloads once, then runs fully offline.')
+                         'Bigger models are more accurate but slower. Each model downloads once, then runs fully offline.',
+                         divider=True)
+        self._builtin_field = f1
         choices = list(dict.fromkeys(TRANSCRIPTION_MODELS))
         if self.model_var.get() not in choices:
             choices.append(self.model_var.get())
@@ -3732,10 +5470,86 @@ class SettingsWindow:
         self._meta_status.pack(side='left', padx=(0, 9))
         self._meta_note = self._lbl(meta, '', 11, 'text_faint')
         self._meta_note.pack(side='left')
+        # ---- custom connector ---------------------------------------------------
+        f3 = self._field(card, 'Custom connector',
+                         'OpenAI-compatible POST /audio/transcriptions endpoint. Works with local servers '
+                         '(faster-whisper-server, Speaches, whisper.cpp) and cloud APIs (OpenAI, Groq).',
+                         divider=True)
+        self._conn_field = f3
+        crow = ctk.CTkFrame(f3, fg_color='transparent')
+        crow.pack(anchor='w', padx=18, pady=(10, 0))
+        self._conn_status = self._chip(crow, 'Not configured', pal['chip_bg'], pal['chip_text'],
+                                       pal['chip_border'])
+        self._conn_status.pack(side='left', padx=(0, 8))
+        self._conn_note = self._lbl(crow, '', 11, 'text_faint')
+        self._conn_note.pack(side='left')
+        # Small refresh circle: green when the endpoint answers, red when offline.
+        self._conn_live_btn = self._status_button(crow, self._check_connector_live)
+        self._conn_live_btn.pack(side='left', padx=(11, 0))
+        self._conn_live_lbl = self._lbl(crow, '', 11, 'text_faint', wrap=300)
+        self._conn_live_lbl.pack(side='left', padx=(7, 0))
+        self._lbl(f3, 'Endpoint type', 12.5, 'text', True).pack(fill='x', padx=18, pady=(12, 0))
+        self._conn_kind_seg = ctk.CTkFrame(f3, fg_color=pal['seg_bg'], border_color=pal['seg_border'],
+                                           border_width=1, corner_radius=11)
+        self._conn_kind_seg.pack(anchor='w', padx=18, pady=(7, 0))
+        self._conn_kind_btns = {}
+        for i, (val, label, w) in enumerate((('local', 'Local server', 108), ('cloud', 'Cloud API', 100))):
+            b = self._seg_button(self._conn_kind_seg, label, w, lambda v=val: self.connector_kind_var.set(v))
+            b.grid(row=0, column=i, padx=(3 if i == 0 else 0, 3 if i == 1 else 0), pady=3)
+            self._conn_kind_btns[val] = b
+        self._lbl(f3, 'Provider', 12.5, 'text', True).pack(fill='x', padx=18, pady=(14, 0))
+        self._conn_provider_seg = ctk.CTkFrame(f3, fg_color=pal['seg_bg'],
+                                               border_color=pal['seg_border'],
+                                               border_width=1, corner_radius=11)
+        self._conn_provider_seg.pack(anchor='w', padx=18, pady=(7, 0))
+        self._conn_provider_btns = {}
+        prov_w = max(100, int(300 / max(1, len(CONNECTOR_PROVIDERS))))
+        for i, (pval, plabel, purl) in enumerate(CONNECTOR_PROVIDERS):
+            b = self._seg_button(self._conn_provider_seg, plabel, prov_w,
+                                 lambda v=pval, u=purl: self._pick_provider(v, u))
+            b.grid(row=0, column=i,
+                   padx=(3 if i == 0 else 0, 3 if i == len(CONNECTOR_PROVIDERS) - 1 else 0),
+                   pady=3)
+            self._conn_provider_btns[pval] = b
+        self._style_provider_seg()
+        self.connector_provider_var.trace_add('write', lambda *a: self._style_provider_seg())
+        self._lbl(f3, 'Endpoint URL', 12.5, 'text', True).pack(fill='x', padx=18, pady=(14, 0))
+        self._conn_url_entry = self._entry(f3, self.connector_url_var,
+                                           placeholder='http://localhost:8000  (path added automatically)')
+        self._conn_url_entry.pack(fill='x', padx=18, pady=(6, 0))
+        self._conn_url_hint = self._lbl(f3, '', 11, 'text_faint', wrap=560)
+        self._conn_url_hint.pack(fill='x', padx=18, pady=(4, 0))
+        self._lbl(f3, 'Model name (sent as "model")', 12.5, 'text', True).pack(fill='x', padx=18, pady=(12, 0))
+        self._conn_model_entry = self._entry(f3, self.connector_model_var,
+                                             placeholder='whisper-1 · whisper-large-v3-turbo · optional for local')
+        self._conn_model_entry.pack(fill='x', padx=18, pady=(6, 0))
+        self._lbl(f3, 'API key (optional)', 12.5, 'text', True).pack(fill='x', padx=18, pady=(12, 0))
+        self._conn_key_entry = self._entry(f3, self.connector_api_key_var,
+                                           placeholder='sk-… (stored locally in config.json)', show='•')
+        self._conn_key_entry.pack(fill='x', padx=18, pady=(6, 0))
+        lr = ctk.CTkFrame(f3, fg_color='transparent')
+        lr.pack(fill='x', padx=18, pady=(14, 0))
+        lr.grid_columnconfigure(0, weight=1)
+        self._lbl(lr, 'Live transcription', 12.5, 'text', True).grid(row=0, column=0, sticky='w')
+        self._lbl(lr, 'Send short chunks while you speak so words appear as you talk. Turn off to upload the '
+                     'whole recording in one request when you stop.', 11.5, 'text_muted', wrap=440).grid(
+            row=1, column=0, sticky='w', pady=(2, 0))
+        self._make_toggle(lr, self.connector_live_var).grid(row=0, column=1, rowspan=2, padx=(12, 0), sticky='e')
+        tr = ctk.CTkFrame(f3, fg_color='transparent')
+        tr.pack(fill='x', padx=18, pady=(14, 16))
+        self._conn_test_btn = ctk.CTkButton(tr, text='Test connection', command=self._test_connector,
+                                            width=132, height=34, corner_radius=10, border_width=1,
+                                            fg_color=pal['btn_ghost_bg'], hover_color=pal['btn_ghost_hover'],
+                                            border_color=pal['btn_ghost_border'], text_color=pal['btn_ghost_text'],
+                                            font=_ctk_font(12.5, bold=True))
+        self._conn_test_btn.pack(side='left')
+        self._conn_test_lbl = self._lbl(tr, '', 11.5, 'text_muted', wrap=360)
+        self._conn_test_lbl.pack(side='left', padx=(10, 0), fill='x', expand=True)
         # spoken language — English-only models speak only English, so the
         # हिन्दी / Auto-detect choices are hidden for them and language is locked to English.
         f2 = self._field(card, 'Spoken language',
                          'Fix the language for speed, or let auto-detect pick it from your speech.', divider=True)
+        self._lang_field = f2
         self._lang_host = ctk.CTkFrame(f2, fg_color='transparent')
         self._lang_host.pack(anchor='w', padx=18, pady=(11, 0))
         # multilingual models: English / हिन्दी / Auto-detect segmented control
@@ -3764,11 +5578,13 @@ class SettingsWindow:
         self._lang_single_note.pack(side='left', padx=(10, 0))
         holder = ctk.CTkFrame(f2, fg_color='transparent', height=1)
         holder.pack(fill='x', padx=18)
+        self._lang_holder = holder
         self._lang_box = self._callout_make(holder, '', '', 'info')
         ctk.CTkFrame(f2, fg_color='transparent', height=16, width=1).pack()
         self._refresh_transcription_dyn()
-        self._callout(parent, 'Private by default.',
-                      'Audio is transcribed on this PC — nothing is uploaded. Saving a new speech model downloads it if needed, shows progress on top, then switches right away.')
+        self._privacy_box = self._callout_make(parent, '', '', 'info')
+        self._privacy_box.pack(fill='x', pady=(6, 0))
+        self._refresh_privacy()
 
     def _refresh_model_status(self, model, info):
         if self._meta_status is None or not self._meta_status.winfo_exists():
@@ -3846,16 +5662,341 @@ class SettingsWindow:
         if self._meta_note is not None and self._meta_note.winfo_exists():
             self._meta_note.configure(text=note)
 
+    # ---- custom connector: dynamic state, test button, privacy copy ---------
+    def _set_conn_test_text(self, text, tone='muted'):
+        lbl = self._conn_test_lbl
+        if lbl is None:
+            return
+        try:
+            if not lbl.winfo_exists():
+                return
+            pal = self.pal
+            col = {'ok': pal['accent_deep'] if self.theme == 'light' else pal['accent'],
+                   'err': pal['danger_text'],
+                   'muted': pal['text_muted']}.get(tone, pal['text_muted'])
+            lbl.configure(text=text, text_color=col)
+        except Exception:
+            pass
+
+    def _conn_signature(self):
+        return (self.connector_kind_var.get(), self.connector_url_var.get().strip(),
+                self.connector_model_var.get().strip(), self.connector_api_key_var.get().strip(),
+                self.lang_var.get())
+
+    def _reset_conn_test(self, clear_label=True):
+        if self._conn_test_running:
+            self._conn_test_token += 1
+            self._conn_test_running = False
+        self._conn_test_sig = None
+        btn = self._conn_test_btn
+        if btn is not None:
+            try:
+                if btn.winfo_exists():
+                    btn.configure(state='normal', text='Test connection')
+            except Exception:
+                pass
+        if clear_label:
+            self._set_conn_test_text('', 'muted')
+
+    def _pick_provider(self, pval, purl):
+        """User chose a provider preset: fill the URL and mark it chosen."""
+        self.connector_provider_var.set(pval)
+        if purl:
+            self.connector_url_var.set(purl)
+        self._style_provider_seg()
+        try:
+            self._dirty = (self._snapshot() != self._baseline)
+            self._update_note()
+        except Exception:
+            pass
+
+    def _style_provider_seg(self):
+        pal = self.pal
+        seg = getattr(self, '_conn_provider_seg', None)
+        if seg is None or not seg.winfo_exists():
+            return
+        cur = self.connector_provider_var.get()
+        for pval, btn in self._conn_provider_btns.items():
+            on = (pval == cur)
+            btn.configure(fg_color=pal['seg_active_bg'] if on else 'transparent',
+                          text_color=pal['seg_active_text'] if on else pal['seg_text'],
+                          border_width=1 if on else 0,
+                          border_color=pal['seg_active_border'] if on else pal['seg_active_bg'])
+
+    def _test_connector(self):
+        if self.connector_mode_var.get() != 'custom' or self._conn_test_running:
+            return
+        ok, norm, err = _validate_connector_url(self.connector_url_var.get())
+        if not ok:
+            self._set_conn_test_text(err or 'Enter a valid endpoint URL', 'err')
+            return
+        model = self.connector_model_var.get().strip()
+        key = self.connector_api_key_var.get().strip()
+        lang = self.lang_var.get()
+        lang_hint = lang if lang in ('en', 'hi') else ''
+        self._conn_test_running = True
+        self._conn_test_token += 1
+        token = self._conn_test_token
+        self._conn_test_sig = self._conn_signature()
+        btn = self._conn_test_btn
+        if btn is not None:
+            try:
+                btn.configure(state='disabled', text='Testing…')
+            except Exception:
+                pass
+        self._set_conn_test_text('Contacting endpoint…', 'muted')
+
+        def work():
+            res = connector_selftest(norm, model=model, api_key=key, lang=lang_hint,
+                                     timeout=CONNECTOR_TEST_TIMEOUT)
+            try:
+                self.app.root.after(0, lambda: self._finish_connector_test(token, res))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_connector_test(self, token, res):
+        if token != self._conn_test_token:
+            return
+        self._conn_test_running = False
+        btn = self._conn_test_btn
+        if btn is not None:
+            try:
+                if btn.winfo_exists():
+                    btn.configure(state='normal', text='Test connection')
+            except Exception:
+                pass
+        try:
+            ok, msg, secs = res
+        except Exception:
+            ok, msg, secs = False, 'Unexpected test result', 0.0
+        if ok:
+            self._set_conn_test_text(f'Connected · {secs:.2f}s', 'ok')
+            self._apply_conn_live(True, '')
+        else:
+            self._set_conn_test_text(f'Failed · {msg}', 'err')
+
+    # ---- custom connector: live endpoint indicator (refresh circle) ---------
+    def _conn_live_signature(self):
+        return (self.connector_mode_var.get(), self.connector_url_var.get().strip(),
+                self.connector_api_key_var.get().strip())
+
+    def _set_conn_live_text(self, text, tone='faint'):
+        lbl = getattr(self, '_conn_live_lbl', None)
+        try:
+            if lbl is None or not lbl.winfo_exists():
+                return
+            pal = self.pal
+            col = {'ok': pal['chip_green_text'], 'err': pal['danger_text'],
+                   'warn': pal['amber_text'], 'faint': pal['text_faint']}.get(tone, pal['text_faint'])
+            lbl.configure(text=text, text_color=col)
+        except Exception:
+            pass
+
+    def _reset_conn_live(self):
+        """Inputs changed: the last probe result no longer describes this endpoint."""
+        if self._conn_live_running:
+            self._conn_live_token += 1
+            self._conn_live_running = False
+        self._conn_live_sig = None
+        self._conn_live_res = None
+        self._set_status_dot(self._conn_live_btn, 'idle')
+        self._set_conn_live_text('', 'faint')
+
+    def _apply_conn_live(self, live, detail, secs=None):
+        """Paint the refresh circle: green when the endpoint answered, red when offline."""
+        try:
+            if live:
+                self._set_status_dot(self._conn_live_btn, 'ok')
+                note = 'Endpoint live'
+                if detail:
+                    note += f' · {detail}'
+                if isinstance(secs, (int, float)):
+                    note += f' · {secs:.2f}s'
+                self._set_conn_live_text(note, 'ok')
+            else:
+                self._set_status_dot(self._conn_live_btn, 'bad')
+                self._set_conn_live_text(f'Offline · {detail}' if detail else 'Offline', 'err')
+        except Exception:
+            pass
+
+    def _check_connector_live(self, auto=False):
+        """Probe GET /v1/models on the configured endpoint. Any HTTP reply means live."""
+        btn = getattr(self, '_conn_live_btn', None)
+        try:
+            if btn is None or not btn.winfo_exists():
+                return
+        except Exception:
+            return
+        if self.connector_mode_var.get() != 'custom' or self._conn_live_running:
+            return
+        ok, norm, err = _validate_connector_url(self.connector_url_var.get())
+        if not ok:
+            self._conn_live_token += 1
+            self._conn_live_running = False
+            self._conn_live_sig = None
+            self._conn_live_res = None
+            self._set_status_dot(btn, 'idle')
+            self._set_conn_live_text(err or 'Enter an endpoint URL', 'warn')
+            return
+        sig = self._conn_live_signature()
+        if auto and sig == self._conn_live_sig and self._conn_live_res is not None:
+            # Same endpoint as the last probe: repaint it instead of probing again.
+            live, detail, secs = self._conn_live_res
+            self._apply_conn_live(live, detail, secs)
+            return
+        key = self.connector_api_key_var.get().strip()
+        self._conn_live_running = True
+        self._conn_live_sig = sig
+        self._conn_live_token = getattr(self, '_conn_live_token', 0) + 1
+        token = self._conn_live_token
+        self._set_status_dot(btn, 'checking')
+        self._set_conn_live_text('Checking endpoint…', 'faint')
+
+        def work():
+            try:
+                res = conn_models_probe(norm, key, timeout=6.0)
+            except Exception as e:
+                res = (False, str(e), 0.0)
+            try:
+                self.app.root.after(0, lambda: self._finish_conn_live(token, sig, res))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_conn_live(self, token, sig, res):
+        if token != getattr(self, '_conn_live_token', 0):
+            return
+        self._conn_live_running = False
+        try:
+            live, detail, secs = res
+        except Exception:
+            live, detail, secs = False, 'Unexpected result', 0.0
+        self._conn_live_sig = sig
+        self._conn_live_res = (live, detail, secs)
+        self._apply_conn_live(live, detail, secs)
+
+    def _refresh_connector_dyn(self):
+        pal = self.pal
+        kind = self.connector_kind_var.get()
+        if kind not in CONNECTOR_KINDS:
+            kind = 'local'
+        url = self.connector_url_var.get().strip()
+        model = self.connector_model_var.get().strip()
+        key = self.connector_api_key_var.get().strip()
+        ok, norm, err = _validate_connector_url(url)
+        # Changing any request input invalidates a shown/running connection test.
+        if self._conn_test_sig is not None and self._conn_signature() != self._conn_test_sig:
+            self._reset_conn_test(True)
+        # The live circle describes one specific endpoint: stale results are dropped.
+        live_sig = self._conn_live_signature()
+        if self._conn_live_sig is not None and self._conn_live_sig != live_sig:
+            self._reset_conn_live()
+        if self._conn_url_entry is not None and self._conn_url_entry.winfo_exists():
+            try:
+                ph = ('http://localhost:8000  (path added automatically)' if kind == 'local'
+                      else 'https://api.openai.com/v1/audio/transcriptions')
+                self._conn_url_entry.configure(placeholder_text=ph)
+            except Exception:
+                pass
+        if getattr(self, '_conn_url_hint', None) is not None and self._conn_url_hint.winfo_exists():
+            if kind == 'local':
+                hint = ('Host and port are enough — /v1/audio/transcriptions is added automatically. '
+                        'Loopback and LAN servers bypass the system proxy.')
+            else:
+                hint = ('Use the full endpoint URL of your provider. The audio clip is uploaded to this '
+                        'host and your API key is sent as a Bearer token.')
+            self._conn_url_hint.configure(text=hint)
+        cfg = self.app.cfg
+        saved_ok = _connector_ready(cfg)
+        saved_same = bool(
+            saved_ok and ok
+            and _connector_kind(cfg) == kind
+            and str(_cfg_get(cfg, 'connector_url', '')).strip() == norm
+            and str(_cfg_get(cfg, 'connector_model', '') or '').strip() == model
+            and str(_cfg_get(cfg, 'connector_api_key', '') or '').strip() == key
+            and bool(_cfg_get(cfg, 'connector_live', True)) == bool(self.connector_live_var.get())
+            and str(_cfg_get(cfg, 'lang', 'en')) == self.lang_var.get())
+        if not ok:
+            self._style_chip(self._conn_status, 'Not configured', pal['amber_bg'], pal['amber_text'],
+                             pal['amber_border'])
+            note = err or 'Enter an endpoint URL'
+        elif saved_same:
+            self._style_chip(self._conn_status, 'Active', pal['chip_green_bg'], pal['chip_green_text'],
+                             pal['chip_green_border'])
+            note = (f'{_connector_host(norm) or "endpoint"} · live streaming '
+                    f'{"on" if self.connector_live_var.get() else "off"} · next recording uses it')
+        else:
+            self._style_chip(self._conn_status, 'Ready to save', pal['chip_bg'], pal['chip_text'],
+                             pal['chip_border'])
+            note = f'{_connector_host(norm) or "endpoint"} · applies when you save'
+        if self._conn_note is not None and self._conn_note.winfo_exists():
+            self._conn_note.configure(text=note)
+        # When the custom card is open with a usable URL, keep the circle honest:
+        # probe once per endpoint automatically (debounced while typing), and repaint
+        # cached results when nothing changed.
+        live_btn = getattr(self, '_conn_live_btn', None)
+        if live_btn is not None and live_btn.winfo_exists():
+            if self.connector_mode_var.get() == 'custom' and ok:
+                job = getattr(self, '_conn_probe_job', None)
+                if job is not None:
+                    try:
+                        if self.win.winfo_exists():
+                            self.win.after_cancel(job)
+                    except Exception:
+                        pass
+                self._conn_probe_job = self.win.after(700, lambda: self._check_connector_live(auto=True))
+            elif self._conn_live_sig is not None or self._conn_live_running:
+                self._reset_conn_live()
+
+    def _refresh_privacy(self):
+        mode = self.connector_mode_var.get()
+        kind = self.connector_kind_var.get()
+        url = self.connector_url_var.get()
+        title, short, lead, body, pkind = _privacy_summary(mode, kind, url)
+        for lbl, txt in ((self._privacy_title_lbl, title), (self._privacy_body_lbl, short)):
+            try:
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(text=txt)
+            except Exception:
+                pass
+        self._restyle_callout(self._privacy_box, lead, body, pkind)
+
     def _refresh_transcription_dyn(self):
         if self._meta_lang is None or not self._meta_lang.winfo_exists():
             return
         pal = self.pal
         model = self.model_var.get()
-        multi = _model_is_multilingual(model)
+        custom = self.connector_mode_var.get() == 'custom'
+        # source + endpoint-type segmented controls
+        for val, btn in self._src_btns.items():
+            self._style_seg(btn, val == ('custom' if custom else 'builtin'))
+        kind = self.connector_kind_var.get()
+        for val, btn in self._conn_kind_btns.items():
+            self._style_seg(btn, val == kind)
+        # swap the built-in model block for the custom connector block
+        try:
+            if custom:
+                if self._builtin_field.winfo_manager():
+                    self._builtin_field.pack_forget()
+                if not self._conn_field.winfo_manager():
+                    self._conn_field.pack(fill='x', before=self._lang_field)
+            else:
+                if self._conn_field.winfo_manager():
+                    self._conn_field.pack_forget()
+                if not self._builtin_field.winfo_manager():
+                    self._builtin_field.pack(fill='x', before=self._lang_field)
+        except Exception:
+            pass
+        # A custom connector handles any language, like a multilingual model.
+        multi = True if custom else _model_is_multilingual(model)
+        model_multi = _model_is_multilingual(model)
         info = MODEL_INFO.get(model, {'size': '—', 'speed': '—',
-                                      'lang': 'Multilingual' if multi else 'English only',
-                                      'multi': multi})
-        if multi:
+                                      'lang': 'Multilingual' if model_multi else 'English only',
+                                      'multi': model_multi})
+        if model_multi:
             self._style_chip(self._meta_lang, info['lang'], pal['chip_teal_bg'], pal['chip_teal_text'],
                              pal['chip_teal_border'])
         else:
@@ -3867,9 +6008,14 @@ class SettingsWindow:
             self._refresh_model_status(model, info)
         except Exception:
             pass
+        if custom:
+            try:
+                self._refresh_connector_dyn()
+            except Exception:
+                pass
         lang = self.lang_var.get()
-        # Language tiles exist only for multilingual models; English-only models
-        # get a single fixed English pill and an explanatory hint instead.
+        # Language tiles exist only for multilingual models / custom connectors;
+        # English-only models get a single fixed English pill and a hint instead.
         self._toggle_packed(self._lang_seg, multi)
         self._toggle_packed(self._lang_single, not multi)
         if multi:
@@ -3880,31 +6026,37 @@ class SettingsWindow:
                               border_width=1 if on else 0,
                               border_color=pal['seg_active_border'] if on else pal['seg_active_bg'])
         lead = body = ''
-        shruti = _model_is_shruti(model)
-        if not multi:
-            lead = 'English-only model.'
-            body = ('Language is locked to English. Pick a multilingual model to dictate in हिन्दी '
-                    'or let Whisper auto-detect. Small, medium or large-v3 are the most accurate for हिन्दी.')
-        elif shruti and lang == 'hi':
-            lead = 'Shruti is set to हिन्दी.'
-            body = ('Hindi words come out in Devanagari and English words stay in English — good for Hinglish. '
-                    'Shruti is built for हिन्दी, but may miss uncommon names and technical terms.')
-        elif shruti and lang == 'en':
-            lead = 'Shruti is set to English.'
-            body = ('Shruti keeps English words in English, but it is tuned for हिन्दी and Hinglish. '
-                    'Whisper small or medium is more accurate for pure English.')
-        elif shruti:
-            lead = 'Auto-detect is on.'
-            body = ('Shruti guesses between हिन्दी and English from your first words — Hinglish works too. '
-                    'Pick English or हिन्दी to lock it for steadier results.')
-        elif lang == 'hi' and model in ('tiny', 'base'):
-            lead = f'{model} is fast, but often mishears हिन्दी.'
-            body = ('Pick small, medium or large-v3 for much better Hindi accuracy. '
-                    'Keep हिन्दी selected so Whisper does not have to guess.')
-        elif lang == 'auto':
-            lead = 'Auto-detect is on.'
-            body = ('Whisper guesses the language from your first words. Pick English or हिन्दी to '
-                    'lock it — fixed languages are faster and steadier.')
+        if custom:
+            if lang == 'auto':
+                lead = 'Auto-detect is on.'
+                body = ('The endpoint guesses the language from your first words. Pick English or हिन्दी '
+                        'to send a fixed language hint — some servers need one.')
+        else:
+            shruti = _model_is_shruti(model)
+            if not multi:
+                lead = 'English-only model.'
+                body = ('Language is locked to English. Pick a multilingual model to dictate in हिन्दी '
+                        'or let Whisper auto-detect. Small, medium or large-v3 are the most accurate for हिन्दी.')
+            elif shruti and lang == 'hi':
+                lead = 'Shruti is set to हिन्दी.'
+                body = ('Hindi words come out in Devanagari and English words stay in English — good for Hinglish. '
+                        'Shruti is built for हिन्दी, but may miss uncommon names and technical terms.')
+            elif shruti and lang == 'en':
+                lead = 'Shruti is set to English.'
+                body = ('Shruti keeps English words in English, but it is tuned for हिन्दी and Hinglish. '
+                        'Whisper small or medium is more accurate for pure English.')
+            elif shruti:
+                lead = 'Auto-detect is on.'
+                body = ('Shruti guesses between हिन्दी and English from your first words — Hinglish works too. '
+                        'Pick English or हिन्दी to lock it for steadier results.')
+            elif lang == 'hi' and model in ('tiny', 'base'):
+                lead = f'{model} is fast, but often mishears हिन्दी.'
+                body = ('Pick small, medium or large-v3 for much better Hindi accuracy. '
+                        'Keep हिन्दी selected so Whisper does not have to guess.')
+            elif lang == 'auto':
+                lead = 'Auto-detect is on.'
+                body = ('Whisper guesses the language from your first words. Pick English or हिन्दी to '
+                        'lock it — fixed languages are faster and steadier.')
         if self._lang_box is not None and self._lang_box.winfo_exists():
             if lead:
                 try:
@@ -3913,6 +6065,17 @@ class SettingsWindow:
                 except Exception:
                     pass
             self._toggle_packed(self._lang_box, bool(lead), fill='x', pady=(12, 0))
+            if not lead:
+                # The hint frame keeps the callout's height after pack_forget;
+                # collapse it so the card does not keep a blank band.
+                try:
+                    self._lang_holder.configure(height=1)
+                except Exception:
+                    pass
+        try:
+            self._refresh_privacy()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ INPUT panel
     def _panel_input(self, parent):
@@ -4082,8 +6245,187 @@ class SettingsWindow:
                 self._bind_click(card, lambda k=mkey: self._pick_model(k))
                 if not sel:
                     self._bind_hover(card, bg, bd, pal['mode_hover_bg'], pal['mode_hover_border'])
+        # ---- model availability ------------------------------------------------
+        # Same validation the Transcription tab shows for speech models: is the
+        # polish model already on this PC, is Ollama reachable, does the GGUF file exist.
+        srow = ctk.CTkFrame(host, fg_color='transparent')
+        srow.pack(fill='x', padx=2, pady=(12, 0))
+        self._pl_status_row = srow
+        self._pl_refresh = self._status_button(srow, self._refresh_polish_check)
+        self._pl_refresh.pack(side='right', padx=(0, 7))
+        self._lbl(srow, 'Check model', 11, 'text_faint').pack(side='right')
+        self._pl_status = self._chip(srow, 'Checking…', pal['chip_bg'], pal['chip_text'],
+                                     pal['chip_border'])
+        self._pl_status.pack(side='left', padx=(0, 9))
+        self._pl_status_note = self._lbl(srow, '', 11, 'text_faint', wrap=340)
+        self._pl_status_note.pack(side='left')
+        self._refresh_polish_model_status()
         self._lbl(host, POLISH_NOTES.get(mode, ''), 11.5, fade(pal['text_faint']), wrap=600).pack(
             fill='x', padx=2, pady=(8, 0))
+
+    # ---- live status control: refresh ring + state dot -------------------------
+    def _status_ring_image(self, kind, size=15):
+        """Refresh ring with a state dot inside: idle / checking / ok / bad / warn."""
+        pal = self.pal
+        size = max(10, int(size))
+        cache = getattr(self, '_ring_cache', None)
+        if cache is None:
+            cache = self._ring_cache = {}
+        key = (kind, size, self.theme)
+        img = cache.get(key)
+        if img is not None:
+            return img
+        col = {'idle': pal['radio_border'], 'checking': pal['text_faint'],
+               'ok': pal['chip_green_text'], 'bad': pal['danger_text'],
+               'warn': pal['amber_text']}.get(kind, pal['radio_border'])
+        ring = _mix(pal['text_muted'], pal['mode_icon_bg'], 0.30 if kind == 'idle' else 0.05)
+        S = size * 4
+        art = Image.new('RGBA', (S, S), (0, 0, 0, 0))
+        d = ImageDraw.Draw(art)
+        cx = cy = (S - 1) / 2.0
+        lw = max(2, int(round(1.5 * 4 * (size / 15.0))))
+        r = cx - lw / 2.0 - 1.5
+        # open arc with a gap at the top-right, drawn as a smooth polyline
+        pts = []
+        a = 55.0
+        while a <= 330.0:
+            th = math.radians(a)
+            pts.append((cx + r * math.cos(th), cy - r * math.sin(th)))
+            a += 6.0
+        d.line(pts, fill=ring, width=lw, joint='curve')
+        # arrowhead at the open end, pointing along the refresh direction
+        th = math.radians(55.0)
+        tip = (cx + r * math.cos(th), cy - r * math.sin(th))
+        tang = (-math.sin(th), -math.cos(th))          # clockwise travel, screen coords
+        norm = (-tang[1], tang[0])
+        ln, wn = 3.2 * (size / 15.0) * 4, 2.1 * (size / 15.0) * 4
+        tail = (tip[0] - tang[0] * ln, tip[1] - tang[1] * ln)
+        d.line([tail, tip], fill=ring, width=lw, joint='curve')
+        d.line([(tail[0] + norm[0] * wn, tail[1] + norm[1] * wn), tip,
+                (tail[0] - norm[0] * wn, tail[1] - norm[1] * wn)], fill=ring, width=lw, joint='curve')
+        dr = S * 0.155
+        d.ellipse([cx - dr, cy - dr, cx + dr, cy + dr], fill=col)
+        art = art.resize((size * 2, size * 2), Image.LANCZOS)
+        img = ctk.CTkImage(light_image=art, dark_image=art, size=(size, size))
+        cache[key] = img
+        self._imgs_keep.append(img)
+        return img
+
+    def _status_button(self, parent, command, size=27):
+        """Little refresh circle that shows whether a model or endpoint is live."""
+        pal = self.pal
+        size = max(20, int(size))
+        box = ctk.CTkButton(parent, text='', width=size, height=size, corner_radius=size // 2,
+                            fg_color=pal['mode_icon_bg'], hover_color=pal['mode_hover_bg'],
+                            border_color=pal['mode_icon_border'], border_width=1,
+                            command=command)
+        box._dot_state = 'idle'
+        box._ring_size = max(10, size - 12)
+        box.configure(image=self._status_ring_image('idle', box._ring_size))
+        return box
+
+    def _set_status_dot(self, box, kind):
+        """Repaint a status button's ring and inner dot for the current state."""
+        if box is None:
+            return
+        try:
+            if not box.winfo_exists() or getattr(box, '_dot_state', None) == kind:
+                return
+            box._dot_state = kind
+            box.configure(image=self._status_ring_image(kind, getattr(box, '_ring_size', 15)))
+        except Exception:
+            pass
+
+    def _polish_check_signature(self):
+        return (bool(self.polish_var.get()), self.pmode_var.get(), self.pmodel_var.get())
+
+    def _refresh_polish_check(self):
+        """Re-run the availability check now (also used by the refresh ring)."""
+        self._pl_check_sig = None
+        self._refresh_polish_model_status(force=True)
+
+    def _refresh_polish_model_status(self, force=False):
+        """Validate the selected polish model: downloaded / not downloaded / reachable."""
+        row = getattr(self, '_pl_status_row', None)
+        if row is None or not row.winfo_exists():
+            return
+        pal = self.pal
+        mode = self.pmode_var.get()
+        model = self.pmodel_var.get()
+        if mode not in ('auto', 'ollama', 'bundled', 'off'):
+            mode = 'auto'
+        if mode == 'off' or not bool(self.polish_var.get()):
+            if row.winfo_manager():
+                row.pack_forget()
+            return
+        if not row.winfo_manager():
+            row.pack(fill='x', padx=2, pady=(12, 0))
+        sig = self._polish_check_signature()
+        polisher = getattr(self.app, 'polisher', None)
+        if (not force and getattr(self, '_pl_check_sig', None) == sig
+                and getattr(self, '_pl_check_state', None) is not None):
+            # Inputs unchanged: reuse the last result instead of shelling out again.
+            chip, note, dot, busy = self._pl_check_state
+            self._apply_polish_status(chip, note, dot, busy)
+            return
+        self._pl_check_sig = sig
+        token = getattr(self, '_pl_check_token', 0) + 1
+        self._pl_check_token = token
+        self._apply_polish_status('Checking…', 'Checking this model on your PC', 'checking', False)
+
+        def work():
+            try:
+                fn = getattr(polisher, 'validate_polish_model', None)
+                state = fn(mode, model) if callable(fn) else _polish_model_state(mode, model, polisher)
+            except Exception:
+                state = _polish_model_state(mode, model)
+            try:
+                self.app.root.after(0, lambda: self._finish_polish_check(token, sig, state))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_polish_check(self, token, sig, state):
+        if token != getattr(self, '_pl_check_token', 0):
+            return
+        self._pl_check_sig = sig
+        self._pl_check_state = state
+        chip, note, dot, busy = state
+        self._apply_polish_status(chip, note, dot, busy)
+        if busy:
+            # A pull/download is in flight: keep the chip live until it settles.
+            def repoll():
+                self._pl_check_job = None
+                try:
+                    if self.win.winfo_exists():
+                        self._refresh_polish_model_status(force=True)
+                except Exception:
+                    pass
+
+            try:
+                if self.win.winfo_exists():
+                    self._pl_check_job = self.win.after(1500, repoll)
+            except Exception:
+                pass
+
+    def _apply_polish_status(self, chip, note, dot, busy):
+        try:
+            pal = self.pal
+            if dot == 'ok':
+                bg, fg, bd = pal['chip_green_bg'], pal['chip_green_text'], pal['chip_green_border']
+            elif dot == 'bad':
+                bg, fg, bd = pal['danger_bg'], pal['danger_text'], pal['danger_border']
+            elif dot == 'warn':
+                bg, fg, bd = pal['amber_bg'], pal['amber_text'], pal['amber_border']
+            else:
+                bg, fg, bd = pal['chip_bg'], pal['chip_text'], pal['chip_border']
+            self._style_chip(self._pl_status, chip, bg, fg, bd)
+            if self._pl_status_note is not None and self._pl_status_note.winfo_exists():
+                self._pl_status_note.configure(text=note)
+            self._set_status_dot(self._pl_refresh, 'checking' if busy else dot)
+        except Exception:
+            pass
 
     def _pick_mode(self, key):
         if not bool(self.polish_var.get()):
@@ -4509,10 +6851,27 @@ class SettingsWindow:
         model = self.model_var.get()
         if model not in TRANSCRIPTION_MODELS:
             model = cfg['model']
+        mode = self.connector_mode_var.get()
+        if mode not in CONNECTOR_MODES:
+            mode = 'builtin'
+        kind = self.connector_kind_var.get()
+        if kind not in CONNECTOR_KINDS:
+            kind = 'local'
+        conn_url = str(self.connector_url_var.get() or '').strip()
+        if mode == 'custom':
+            _ok, _norm, _err = _validate_connector_url(conn_url)
+            if _ok:
+                conn_url = _norm
+        conn_model = str(self.connector_model_var.get() or '').strip()
+        conn_key = str(self.connector_api_key_var.get() or '').strip()
+        conn_live = bool(self.connector_live_var.get())
+        conn_provider = self.connector_provider_var.get()
+        if conn_provider not in CONNECTOR_PROVIDER_KEYS:
+            conn_provider = 'custom'
         lang = self.lang_var.get()
         if lang not in ('en', 'hi', 'auto'):
             lang = 'en'
-        if not _model_is_multilingual(model):
+        if mode != 'custom' and not _model_is_multilingual(model):
             lang = 'en'
         hk = self.hotkey_var.get()
         if hk not in HOTKEY_PRESETS:
@@ -4525,6 +6884,10 @@ class SettingsWindow:
             'aggressive_clean': bool(self.agg_var.get()),
             'device': self._sel_device_index(),
             'autostart': bool(self.auto_var.get()),
+            'connector_mode': mode, 'connector_kind': kind, 'connector_provider': conn_provider,
+            'connector_url': conn_url,
+            'connector_model': conn_model, 'connector_api_key': conn_key,
+            'connector_live': conn_live,
         }
 
     def save(self):
@@ -4534,15 +6897,41 @@ class SettingsWindow:
         if loader is not None and getattr(loader, 'alive', False):
             self._show_toast('Speech model is still preparing — wait for it to finish', warn=True)
             return
+        if self.connector_mode_var.get() == 'custom':
+            ok, norm, err = _validate_connector_url(self.connector_url_var.get())
+            if not ok:
+                self._show_toast('Endpoint URL: ' + (err or 'invalid URL'), warn=True)
+                self._set_conn_test_text(err or 'Enter a valid endpoint URL', 'err')
+                return
+            if norm != self.connector_url_var.get():
+                was = self._loading
+                self._loading = True
+                try:
+                    self.connector_url_var.set(norm)
+                finally:
+                    self._loading = was
         vals = self._collect()
         cfg = self.app.cfg
         trans = self.app.trans
-        needs_switch = (vals['model'] != cfg['model']
-                        or getattr(trans, 'model_name', None) != vals['model']
-                        or not getattr(trans, 'loaded', False))
+        # speech-model switch takes priority (matches Transcription-tab behaviour)
+        if vals['connector_mode'] == 'custom':
+            # No local model download/load is needed for a custom connector.
+            needs_switch = False
+        else:
+            needs_switch = (vals['model'] != cfg['model']
+                            or getattr(trans, 'model_name', None) != vals['model']
+                            or not getattr(trans, 'loaded', False))
         if needs_switch:
             self._begin_model_switch(vals)
             return
+        # --- polish model: download if needed before saving (like speech models) ---
+        # Only when the user is on the polish tab, where polish model controls live.
+        if self.active_tab == 'polish' and self.polish_var.get():
+            pmode = vals['pmode']
+            pmodel = vals['pmodel']
+            if pmode != 'off' and self._polish_needs_download(pmode, pmodel):
+                self._begin_polish_download(vals)
+                return
         self._apply_save(vals, wm=None, prev=None)
 
     def _begin_model_switch(self, vals):
@@ -4583,15 +6972,99 @@ class SettingsWindow:
             pass
         self._show_toast(f'Switch cancelled — kept {cfg["model"]}', warn=True)
 
+    # ------------------------------------------------------------ polish download
+    def _polish_needs_download(self, mode, model):
+        """Return True if the polish model isn't already available locally."""
+        if mode == 'off':
+            return False
+        if mode == 'bundled':
+            return not gguf_state(model)[0]
+        tags = ollama_tags()
+        if tags is None:
+            # Ollama not installed: fall back to the bundled GGUF check.
+            return not gguf_state(model)[0]
+        return not _ollama_has(tags, model)
+
+    def _begin_polish_download(self, vals):
+        """Show a download modal for the selected polish model, then continue saving."""
+        pmode = vals['pmode']
+        pmodel = vals['pmodel']
+        polisher = getattr(self.app, 'polisher', None)
+        if polisher is None:
+            # No polisher available: just proceed with the save.
+            self._apply_save(vals, wm=None, prev=None)
+            return
+        # remember vals so _finish_polish_download can resume the save flow
+        self._pending_polish_vals = vals
+        if pmode == 'bundled':
+            fn = lambda cb: polisher._ensure_bundled(pmodel, progress_cb=cb)
+        elif pmode == 'ollama':
+            fn = lambda cb: polisher.ensure_ollama_model(pmodel, progress_cb=cb)
+        else:  # auto: prefer ollama if installed, else bundled GGUF
+            tags = ollama_tags()
+            if tags is not None:
+                fn = lambda cb: polisher.ensure_ollama_model(pmodel, progress_cb=cb)
+            else:
+                fn = lambda cb: polisher._ensure_bundled(pmodel, progress_cb=cb)
+        # Reuse the same ModelLoader card as the speech model so both look identical.
+        loader = ModelLoader(self.app, pmodel, modal=True, context='settings',
+                             kind='polish', load_fn=fn, label=POLISH_MODEL_LABELS.get(pmodel, pmodel),
+                             on_ready=lambda result: self._finish_polish_download(True, None),
+                             on_cancel=self._cancel_polish_download,
+                             cancel_label='Cancel')
+        self.app.model_loader = loader
+        loader.start()
+
+    def _finish_polish_download(self, ok, error):
+        """Called when the polish download modal closes. Resumes the save flow."""
+        loader = getattr(self.app, 'model_loader', None)
+        if loader is not None:
+            try:
+                loader.close()
+            except Exception:
+                pass
+            self.app.model_loader = None
+        vals = getattr(self, '_pending_polish_vals', None)
+        self._pending_polish_vals = None
+        if not ok:
+            self._show_toast(
+                'Polish model download failed: ' + (error or 'unknown error'), warn=True)
+            return
+        # download succeeded: re-enter save. _polish_needs_download is now False,
+        # so we proceed to the speech-model switch or straight to _apply_save.
+        self.save()
+
+    def _cancel_polish_download(self):
+        """User cancelled the polish download: discard pending save."""
+        self._pending_polish_vals = None
+        self._dirty = (self._snapshot() != self._baseline)
+        self._update_note()
+        try:
+            if self.active_tab == 'polish':
+                self._refresh_polish_model_status(force=True)
+        except Exception:
+            pass
+        self._show_toast('Polish download cancelled', warn=True)
+
+    # ------------------------------------------------------------ save / apply
     def _apply_save(self, vals, wm=None, prev=None):
         cfg = self.app.cfg
         old_data = dict(cfg.data)
         model_new = vals['model']
         lang_new = vals['lang']
-        if lang_new not in ('en', 'hi', 'auto') or not _model_is_multilingual(model_new):
+        mode_new = vals.get('connector_mode', 'builtin')
+        if lang_new not in ('en', 'hi', 'auto') or (mode_new != 'custom'
+                                                     and not _model_is_multilingual(model_new)):
             lang_new = 'en'
         cfg['model'] = model_new
         cfg['lang'] = lang_new
+        cfg['connector_mode'] = mode_new
+        cfg['connector_kind'] = vals.get('connector_kind', 'local')
+        cfg['connector_provider'] = vals.get('connector_provider', 'custom')
+        cfg['connector_url'] = vals.get('connector_url', '')
+        cfg['connector_model'] = vals.get('connector_model', '')
+        cfg['connector_api_key'] = vals.get('connector_api_key', '')
+        cfg['connector_live'] = bool(vals.get('connector_live', True))
         cfg['polish_enabled'] = vals['polish_enabled']
         cfg['polish_mode'] = vals['pmode']
         cfg['polish_model'] = vals['pmodel']
@@ -4631,6 +7104,13 @@ class SettingsWindow:
             self.pmode_var.set(vals['pmode'])
             self.pmodel_var.set(vals['pmodel'])
             self.hotkey_var.set(cfg.hotkey_name)
+            self.connector_mode_var.set(cfg['connector_mode'])
+            self.connector_kind_var.set(cfg['connector_kind'])
+            self.connector_provider_var.set(cfg['connector_provider'])
+            self.connector_url_var.set(cfg['connector_url'])
+            self.connector_model_var.set(cfg['connector_model'])
+            self.connector_api_key_var.set(cfg['connector_api_key'])
+            self.connector_live_var.set(cfg['connector_live'])
         finally:
             self._loading = False
         self._reset_lang_memory()
@@ -4645,6 +7125,8 @@ class SettingsWindow:
         try:
             if self.active_tab == 'transcription':
                 self._refresh_transcription_dyn()
+            elif self.active_tab == 'polish':
+                self._refresh_polish_model_status(force=True)
         except Exception:
             pass
         if wm is not None:
@@ -4713,6 +7195,10 @@ class SettingsWindow:
                 hwnd = ctypes.windll.user32.GetParent(t.winfo_id())
                 rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h)
                 ctypes.windll.user32.SetWindowRgn(hwnd, rgn, True)
+                if hwnd:
+                    # A toast must never take the keyboard away from the settings
+                    # window (or the app behind it) while it is on screen.
+                    _make_hud_window(hwnd)
             except Exception:
                 pass
             t.lift()
