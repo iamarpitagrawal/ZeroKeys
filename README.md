@@ -7,6 +7,9 @@
     <a href="https://github.com/iamarpitagrawal/ZeroKeys/releases">
       <img src="https://img.shields.io/badge/Download-Installer-%23079F91?style=for-the-badge&logo=windows" alt="Download" />
     </a>
+    <a href="https://github.com/iamarpitagrawal/ZeroKeys/releases/tag/v2.0.0">
+      <img src="https://img.shields.io/badge/Version-2.0.0-%2310B981?style=for-the-badge" alt="Version" />
+    </a>
     <a href="https://github.com/iamarpitagrawal/ZeroKeys/blob/main/LICENSE">
       <img src="https://img.shields.io/badge/License-MIT-%23052A94?style=for-the-badge" alt="MIT License" />
     </a>
